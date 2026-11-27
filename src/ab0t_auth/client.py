@@ -21,7 +21,13 @@ from ab0t_auth.core import (
     PermissionCheckResponse,
     TokenValidationResponse,
 )
-from ab0t_auth.errors import AuthServiceError, TokenNotFoundError, map_http_error
+from ab0t_auth.errors import (
+    AuthServiceError,
+    MFARequired,
+    TokenNotFoundError,
+    map_http_error,
+    mfa_required_from_response,
+)
 from ab0t_auth.http import CancellationSafeAsyncClient
 
 # =============================================================================
@@ -99,6 +105,23 @@ def _json_object(response: httpx.Response) -> dict[str, Any]:
     return data
 
 
+def _decision(data: dict[str, Any], field: str, response: httpx.Response) -> bool:
+    """The JSON-boolean decision `field` ("allowed" / "valid") of a 2xx decision reply, or AuthServiceError (0.1.7).
+
+    A reply that does not carry the decision as a JSON boolean (`{}`, the field missing, null, "true", 1) did not answer
+    the question: it is "could not check" → AuthServiceError (503, static body, never cached), never a deny or an
+    "invalid". Up to 0.1.6 such a reply was read as False. The shape goes to the log, not the response.
+    """
+    value = data.get(field)
+    if not isinstance(value, bool):
+        raise AuthServiceError(
+            "Auth service reply carried no decision",
+            original_error=f"'{field}' is {'missing' if field not in data else type(value).__name__} "
+                           f"(HTTP {response.status_code})",
+        )
+    return value
+
+
 def _access_token(data: dict[str, Any], response: httpx.Response) -> str:
     """The `access_token` of a 2xx login / refresh answer, or AuthServiceError (0.1.6).
 
@@ -112,6 +135,17 @@ def _access_token(data: dict[str, Any], response: httpx.Response) -> str:
             original_error=f"access_token {type(token).__name__} (HTTP {response.status_code})",
         )
     return token
+
+
+def _mfa_required(response: httpx.Response) -> MFARequired | None:
+    """0.1.7: the `MFARequired` of a 403 sign-in answer that asks for a second step, else None (any other 403)."""
+    if response.status_code != 403:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return mfa_required_from_response(response.status_code, data)
 
 
 def _bearer_header(token: str) -> str:
@@ -180,6 +214,10 @@ async def login(
     Authenticate user with email/password.
 
     Pure async function - all dependencies passed explicitly.
+
+    0.1.7: when the person's organization requires multi-factor authentication, a correct password raises
+    `MFARequired` (a `PermissionDeniedError`) carrying `mfa_token`, `methods` and `enrollment_required`; finish the
+    sign-in with `verify_mfa(client, config, exc.mfa_token, "totp", code)`. Orgs without MFA are unchanged.
     """
     payload: dict[str, Any] = {
         "email": email,
@@ -211,10 +249,66 @@ async def login(
         )
 
     except httpx.HTTPStatusError as e:
+        mfa = _mfa_required(e.response)
+        if mfa is not None:
+            raise mfa from None  # the response carries the mfa_token: not chained onto the exception
         raise map_http_error(e.response.status_code, _http_error_message(e)) from e
     except httpx.RequestError as e:
         raise AuthServiceError(
             "Failed to connect to auth service",
+            service_url=config.auth_url,
+            original_error=str(e),
+        ) from e
+
+
+async def verify_mfa(
+    client: httpx.AsyncClient,
+    config: AuthConfig,
+    mfa_token: str,
+    method: str,
+    code: str,
+) -> LoginResponse:
+    """
+    Complete a sign-in that raised `MFARequired` with one second factor (0.1.7). POST /auth/mfa/verify.
+
+    `method` is one of the challenge's `methods`: `"totp"` (the 6-digit code of the person's authenticator app) or
+    `"recovery_code"` (one of their single-use recovery codes). Returns the same `LoginResponse` `login()` returns.
+    A passkey (`"webauthn"`) needs a browser ceremony and is completed on the hosted sign-in page.
+
+    Errors: a wrong / used code or an expired challenge → `TokenInvalidError` (401); too many wrong codes →
+    `RateLimitError` (429); the second step refused → `MFARequired` (no `mfa_token`); the auth service unreachable or
+    5xx → `AuthServiceError` (503). The token and the code are never in an error message.
+    """
+    try:
+        response = await client.post(
+            f"{config.auth_url}/auth/mfa/verify",
+            json={"mfa_token": mfa_token, "method": method, "code": code},
+        )
+        response.raise_for_status()
+        data = _json_object(response)
+        user_obj = data.get("user")
+        if not isinstance(user_obj, dict):
+            user_obj = {}
+
+        return LoginResponse(
+            access_token=_access_token(data, response),
+            refresh_token=data.get("refresh_token"),
+            token_type=data.get("token_type", "Bearer"),
+            expires_in=data.get("expires_in"),
+            user_id=user_obj.get("id") or data.get("user_id"),
+            email=user_obj.get("email") or data.get("email"),
+            org_id=data.get("org_id"),
+            permissions=_parse_permissions(data),
+        )
+
+    except httpx.HTTPStatusError as e:
+        mfa = _mfa_required(e.response)
+        if mfa is not None:
+            raise mfa from None
+        raise map_http_error(e.response.status_code, _http_error_message(e)) from e
+    except httpx.RequestError as e:
+        raise AuthServiceError(
+            "Failed to verify the second sign-in step",
             service_url=config.auth_url,
             original_error=str(e),
         ) from e
@@ -282,7 +376,7 @@ async def validate_token(
         data = _json_object(response)
 
         return TokenValidationResponse(
-            valid=_is_true(data.get("valid")),
+            valid=_decision(data, "valid", response),
             user_id=data.get("user_id"),
             email=data.get("email"),
             org_id=data.get("org_id"),
@@ -323,13 +417,19 @@ async def validate_api_key(
         response.raise_for_status()
         data = _json_object(response)
 
+        # 0.1.7: an act-as key — keep who is acting (the auth service's is_delegation / acting_as / scope / chain)
+        acting = data.get("acting_as")
+        is_delegation = data.get("is_delegation") is True and isinstance(acting, str) and bool(acting)
         return ApiKeyValidationResponse(
-            valid=_is_true(data.get("valid")),
+            valid=_decision(data, "valid", response),
             user_id=data.get("user_id"),
             email=data.get("email"),
             org_id=data.get("org_id"),
             permissions=_safe_permissions(data.get("permissions")),
             error=data.get("error"),
+            acting_as=acting if is_delegation else None,
+            delegation_scope=_safe_permissions(data.get("delegation_scope")) if is_delegation else (),
+            delegation_chain=_safe_permissions(data.get("delegation_chain")) if is_delegation else (),
         )
 
     except httpx.HTTPStatusError as e:
@@ -408,7 +508,7 @@ async def check_permission(
         data = _json_object(response)
 
         return PermissionCheckResponse(
-            allowed=_is_true(data.get("allowed")),
+            allowed=_decision(data, "allowed", response),
             permission=request.permission,
             user_id=request.user_id,
             resource_id=request.resource_id,

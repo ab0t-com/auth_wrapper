@@ -1,0 +1,22 @@
+{
+  "about": "How an auth-service client library must read a 2xx reply to a decision call (permission check, token or API-key validation). A decision counts only when the reply is a JSON object whose decision field is a JSON boolean. Anything else is 'could not check': the library refuses the request as unavailable (503, retryable) and never caches it. It is never read as 'denied' or 'invalid'. The same file ships in the Python and Go client libraries; both test suites read it. {FIELD} is the decision field: 'allowed' for permission checks, 'valid' for validation.",
+  "version": 1,
+  "vectors": [
+    {"name": "empty_200",           "status": 200, "body": "",                                        "outcome": "unavailable"},
+    {"name": "no_content_204",      "status": 204, "body": "",                                        "outcome": "unavailable"},
+    {"name": "whitespace_200",      "status": 200, "body": "  \n",                                    "outcome": "unavailable"},
+    {"name": "empty_object",        "status": 200, "body": "{}",                                      "outcome": "unavailable"},
+    {"name": "field_missing",       "status": 200, "body": "{\"reason\":\"permission_denied\"}",      "outcome": "unavailable"},
+    {"name": "field_null",          "status": 200, "body": "{\"{FIELD}\":null}",                      "outcome": "unavailable"},
+    {"name": "field_string_true",   "status": 200, "body": "{\"{FIELD}\":\"true\"}",                  "outcome": "unavailable"},
+    {"name": "field_string_false",  "status": 200, "body": "{\"{FIELD}\":\"false\"}",                 "outcome": "unavailable"},
+    {"name": "field_number_one",    "status": 200, "body": "{\"{FIELD}\":1}",                         "outcome": "unavailable"},
+    {"name": "field_number_zero",   "status": 200, "body": "{\"{FIELD}\":0}",                         "outcome": "unavailable"},
+    {"name": "json_array",          "status": 200, "body": "[]",                                      "outcome": "unavailable"},
+    {"name": "json_string",         "status": 200, "body": "\"true\"",                                "outcome": "unavailable"},
+    {"name": "non_json_html",       "status": 200, "body": "<html>gateway</html>",                    "outcome": "unavailable"},
+    {"name": "decision_true",       "status": 200, "body": "{\"{FIELD}\":true}",                      "outcome": "yes"},
+    {"name": "decision_false",      "status": 200, "body": "{\"{FIELD}\":false}",                     "outcome": "no"},
+    {"name": "decision_false_why",  "status": 200, "body": "{\"{FIELD}\":false,\"reason\":\"permission_denied\"}", "outcome": "no"}
+  ]
+}

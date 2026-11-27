@@ -545,6 +545,10 @@ class AuthGuard:
                 permissions=response.permissions,
                 auth_method=AuthMethod.API_KEY,
                 token_type=TokenType.API_KEY,
+                # 0.1.7: an act-as key names who is acting (getattr: a cached / stubbed 0.1.6 response has no field)
+                acting_as=getattr(response, "acting_as", None),
+                delegation_scope=getattr(response, "delegation_scope", ()),
+                delegation_chain=getattr(response, "delegation_chain", ()),
             )
 
             return AuthResult.ok(user)

@@ -47,13 +47,13 @@ SECTION 2: INSTALLATION
 # Not on PyPI: a package called "ab0t-auth" on PyPI is not ours. Install from GitHub.
 
 # Basic installation (pinned release)
-pip install "ab0t-auth @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.6"
+pip install "ab0t-auth @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.7"
 
 # With FastAPI support
-pip install "ab0t-auth[fastapi] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.6"
+pip install "ab0t-auth[fastapi] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.7"
 
 # With all extras (dev tools)
-pip install "ab0t-auth[dev] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.6"
+pip install "ab0t-auth[dev] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.7"
 
 # From GitHub (latest)
 pip install git+https://github.com/ab0t-com/auth_wrapper.git
@@ -1125,7 +1125,7 @@ STEP 1: ASSESSMENT
 STEP 2: INSTALLATION
 --------------------
 [ ] Add ab0t-auth to requirements/pyproject.toml
-[ ] Install: pip install "ab0t-auth[fastapi] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.6"
+[ ] Install: pip install "ab0t-auth[fastapi] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.7"
 [ ] Verify: python -c "from ab0t_auth import AuthGuard; print('OK')"
 
 STEP 3: CONFIGURATION

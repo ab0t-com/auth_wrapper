@@ -118,6 +118,18 @@ class AuthenticatedUser:
     token_type: TokenType = TokenType.BEARER
     claims: TokenClaims | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # 0.1.7 — who is ACTING when the request is delegated (RFC 8693 `act`), with the auth service's meaning:
+    # `user_id` is the person the request is FOR; `acting_as` is the party acting for them (the outermost actor);
+    # `delegation_chain` = (person, newest actor, ..., oldest actor); `delegation_scope` = what was delegated.
+    # None / () for an ordinary sign-in. Informational for audit; `permissions` is unchanged.
+    acting_as: str | None = None
+    delegation_scope: tuple[str, ...] = field(default_factory=tuple)
+    delegation_chain: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def is_delegation(self) -> bool:
+        """True when another party (an assistant / agent) is acting on behalf of `user_id`."""
+        return bool(self.acting_as)
 
     def has_permission(self, permission: str) -> bool:
         """Check if user has a specific permission."""
@@ -258,6 +270,10 @@ class ApiKeyValidationResponse:
     org_id: str | None = None
     permissions: tuple[str, ...] = field(default_factory=tuple)
     error: str | None = None
+    # 0.1.7 — an act-as key: the auth service names the acting party (see AuthenticatedUser.acting_as)
+    acting_as: str | None = None
+    delegation_scope: tuple[str, ...] = field(default_factory=tuple)
+    delegation_chain: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True, slots=True)

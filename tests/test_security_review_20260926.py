@@ -358,4 +358,10 @@ def test_permission_allowed_must_be_strict_true(value):
                     PermissionCheckRequest(user_id=OWNER, permission="p"),
                 )
 
-    assert asyncio.run(go()).allowed is False, f"allowed={value!r} was treated as a grant"
+    # since 0.1.7: a non-bool decision is no longer read as "deny" — it is
+    # "could not evaluate" and raises AuthServiceError (503 at the edge). The SR-8 property (never a grant) is kept and
+    # strengthened.
+    from ab0t_auth.errors import AuthServiceError
+
+    with pytest.raises(AuthServiceError):
+        asyncio.run(go())  # f"allowed={value!r}" must never be treated as a grant

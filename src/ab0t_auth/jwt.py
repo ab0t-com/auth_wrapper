@@ -129,17 +129,51 @@ def claims_to_token_claims(payload: dict[str, Any]) -> TokenClaims:
     )
 
 
+MAX_DELEGATION_ACTORS = 10
+"""Bound on the `act` chain read from a token (the auth service caps chains at 5 actors; this only stops a hostile
+token from making the reader walk an unbounded structure)."""
+
+
+def delegation_from_payload(payload: dict[str, Any]) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    """(acting_as, delegation_scope, delegation_chain) from a JWT payload's RFC 8693 `act` claim (0.1.7).
+
+    Pure function. `acting_as` is the outermost `act.sub`; the chain is (sub, newest actor, ..., oldest actor), at most
+    MAX_DELEGATION_ACTORS actors; the scope is the `scope` claim in either wire shape (JSON list or RFC 9068 space-
+    delimited string). A missing / malformed `act` (not an object, no string `sub`) is not a delegation: (None, (), ()).
+    """
+    act = payload.get("act")
+    if not isinstance(act, dict) or not isinstance(act.get("sub"), str) or not act.get("sub"):
+        return None, (), ()
+    sub = payload.get("sub")
+    chain: list[str] = [sub] if isinstance(sub, str) and sub else []
+    node: Any = act
+    while isinstance(node, dict) and isinstance(node.get("sub"), str) and node.get("sub") \
+            and len(chain) < MAX_DELEGATION_ACTORS + 1:
+        chain.append(node["sub"])
+        node = node.get("act")
+    raw_scope = payload.get("scope")
+    if isinstance(raw_scope, str):
+        scope = tuple(raw_scope.split())
+    elif isinstance(raw_scope, (list, tuple)):
+        scope = tuple(s for s in raw_scope if isinstance(s, str))
+    else:
+        scope = ()
+    return act["sub"], scope, tuple(chain)
+
+
 def token_claims_to_user(
     claims: TokenClaims, auth_method: AuthMethod = AuthMethod.JWT
 ) -> AuthenticatedUser:
     """
     Convert TokenClaims to AuthenticatedUser.
 
-    Pure function.
+    Pure function. 0.1.7: a delegated token (RFC 8693 `act`) also fills acting_as / delegation_scope / delegation_chain.
     """
     user_id = claims.user_id or claims.sub
     if not user_id:
         raise TokenInvalidError("Token missing user identifier (sub or user_id)")
+
+    acting_as, delegation_scope, delegation_chain = delegation_from_payload(claims.raw or {})
 
     return AuthenticatedUser(
         user_id=user_id,
@@ -150,6 +184,9 @@ def token_claims_to_user(
         auth_method=auth_method,
         token_type=TokenType.BEARER,
         claims=claims,
+        acting_as=acting_as,
+        delegation_scope=delegation_scope,
+        delegation_chain=delegation_chain,
     )
 
 

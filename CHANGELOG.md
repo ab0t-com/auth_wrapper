@@ -5,6 +5,52 @@ All notable changes to ab0t-auth will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-11-27
+
+Patch release: one error-contract fix that consumers can see on the wire, and a typed answer for sign-ins that need a
+second step (multi-factor authentication). **No code change is required; no public signature changes** (one class and
+one function are added). Read `migrations/v0.1.6-to-v0.1.7/MIGRATION.md`.
+
+### Fixed
+
+- **MEDIUM (error contract): a decision reply that carries no decision is a 503, not a deny** (`client.py`). A 2xx from
+  `/permissions/check`, `/auth/validate-api-key` or `/auth/validate` whose JSON object has no boolean decision (`{}`,
+  `allowed` / `valid` missing, `null`, the string `"true"`, a number) was read as `False`: a server-mode permission check
+  answered **403** and cached that "deny" for the negative TTL, and an API key was answered **401 "Invalid API key"**.
+  The auth service did not answer the question, so "you may not" was the wrong message (people saw "no access" when the
+  truth was "try again"). Such a reply now raises `AuthServiceError` like any other unusable reply (0.1.6 already did
+  this for a body that is not JSON or not an object): **503** `{"error": "AUTH_SERVICE_ERROR", "message": "Service
+  temporarily unavailable"}`, never cached, the reply's shape logged (event `auth_service_error`). Still fail-closed:
+  the request is refused. A real `{"allowed": false}` / `{"valid": false}` is unchanged (403 / 401). With the opt-in
+  `permission_fallback="client"`, such a reply now takes that fallback (the permission is read from the person's own
+  verified token claims) instead of a deny — the treatment that setting already gave an outage.
+- The cases are a shared conformance file (`tests/fixtures/decision_reply_vectors.json`); the Go client library reads
+  the same file, so both libraries read a decision reply the same way.
+
+### Added
+
+- **A delegated request says who is acting** (`core.py`, `jwt.py`, `client.py`, `guard.py`, `flask.py`).
+  `AuthenticatedUser` gains `acting_as` (the assistant / agent acting for `user_id`, the outermost RFC 8693 `act.sub`),
+  `delegation_scope` (what was delegated), `delegation_chain` (`(person, newest actor, ..., oldest actor)`) and the
+  property `is_delegation`. They are filled from a delegation JWT's `act` / `scope` claims and from the auth service's
+  validate-api-key reply for an act-as key (`ApiKeyValidationResponse` gains the same three fields). Use them to record
+  "the assistant changed this for Dana". For an ordinary sign-in they are `None` / `()`; `permissions` is unchanged. The
+  Go client library already exposes the same four fields.
+- **A sign-in that needs a second step raises `MFARequired`, and `verify_mfa` completes it** (`errors.py`,
+  `client.py`). When a person's organization requires multi-factor authentication, the auth service answers their
+  correct password with 403 and `detail.code` `mfa_required` (or `mfa_enrollment_required` when nothing is set up yet)
+  plus a 5-minute `mfa_token`. `client.login` used to turn that into a plain `PermissionDeniedError` ("Auth service
+  returned HTTP 403"), so a caller could not tell "needs a second step" from "not allowed" and could not reach the
+  token. It now raises `MFARequired` — a `PermissionDeniedError` subclass (so every handler that caught the 403 still
+  catches it), code `MFA_REQUIRED` — with `mfa_token`, `methods` (`totp`, `recovery_code`, `webauthn`),
+  `enrollment_required` and `expires_in`. Finish the sign-in with
+  `verify_mfa(client, config, exc.mfa_token, "totp", code)` (POST `/auth/mfa/verify`; returns the same `LoginResponse`
+  as `login`). `mfa_token` is `None` when the sign-in cannot continue here (the organization requires MFA and nothing
+  usable is set up — an admin has to help); `enrollment_required=True` means the person sets up an authenticator app
+  first, on the organization's hosted sign-in page. The `mfa_token` is never in `str(exc)`, `to_dict()` or `details`,
+  and the HTTP error that carried it is not chained onto the exception. Organizations without MFA see no change. The
+  cases are a shared conformance file (`tests/fixtures/mfa_challenge_vectors.json`) that the Go client library reads too.
+
 ## [0.1.6] - 2026-11-27
 
 Patch release: one reliability fix in the SDK's outbound HTTP client, and error-contract fixes that **every consumer

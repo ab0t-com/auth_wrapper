@@ -47,6 +47,7 @@ from ab0t_auth.errors import (
     ConfigurationError,
     ConsentRequiredError,
     MeshTokenError,
+    MFARequired,
     NoConnectionError,
     PermissionCheckUnavailableError,
     PermissionDeniedError,
@@ -104,7 +105,7 @@ except ImportError:
     protected = _fastapi_not_installed
     permission_required = _fastapi_not_installed
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 __all__ = [
     # Core types
@@ -156,6 +157,7 @@ __all__ = [
     "TokenInvalidError",
     "TokenNotFoundError",
     "PermissionDeniedError",
+    "MFARequired",
     "AuthServiceError",
     "PermissionCheckUnavailableError",
     "AuthCheckError",

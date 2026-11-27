@@ -1,0 +1,43 @@
+{
+  "about": "How an auth-service client library reads a password sign-in that needs a second step (multi-factor authentication), and how it completes that step. When the person's organization requires MFA, a CORRECT password is answered 403 with detail.code 'mfa_required' (a second factor is set up: complete with POST /auth/mfa/verify) or 'mfa_enrollment_required' (nothing is set up yet: the person sets up an authenticator app, normally on the hosted sign-in page), plus a short-lived mfa_token. A 403 'mfa_required' WITHOUT an mfa_token means the sign-in cannot continue here (for example no usable factor and set-up at sign-in is off): the person needs an organization admin. Any other 403 is not an MFA answer. The mfa_token is a short-lived credential: a library never puts it in an error message. The same file ships in the Python and Go client libraries; both test suites read it.",
+  "version": 1,
+  "login_replies": [
+    {"name": "challenge_any_factor", "status": 403,
+     "body": "{\"detail\":{\"code\":\"mfa_required\",\"message\":\"Multi-factor authentication required\",\"mfa_token\":\"mfat_example-challenge-token\",\"methods\":[\"webauthn\",\"totp\",\"recovery_code\"],\"expires_in\":300}}",
+     "outcome": "mfa", "mfa_token": "mfat_example-challenge-token", "methods": ["webauthn", "totp", "recovery_code"], "enrollment_required": false, "expires_in": 300},
+    {"name": "challenge_app_only", "status": 403,
+     "body": "{\"detail\":{\"code\":\"mfa_required\",\"message\":\"Multi-factor authentication required\",\"mfa_token\":\"mfat_example-challenge-token\",\"methods\":[\"totp\"],\"expires_in\":300}}",
+     "outcome": "mfa", "mfa_token": "mfat_example-challenge-token", "methods": ["totp"], "enrollment_required": false, "expires_in": 300},
+    {"name": "enrollment_required", "status": 403,
+     "body": "{\"detail\":{\"code\":\"mfa_enrollment_required\",\"message\":\"Set up multi-factor authentication to continue\",\"mfa_token\":\"mfat_example-enrolment-token\",\"methods\":[\"totp\"],\"expires_in\":300}}",
+     "outcome": "mfa", "mfa_token": "mfat_example-enrolment-token", "methods": ["totp"], "enrollment_required": true, "expires_in": 300},
+    {"name": "refused_no_token", "status": 403,
+     "body": "{\"detail\":{\"code\":\"mfa_required\",\"message\":\"Multi-factor authentication required\"}}",
+     "outcome": "mfa", "mfa_token": null, "methods": [], "enrollment_required": false, "expires_in": null},
+    {"name": "methods_not_a_list", "status": 403,
+     "body": "{\"detail\":{\"code\":\"mfa_required\",\"message\":\"Multi-factor authentication required\",\"mfa_token\":\"mfat_example-challenge-token\",\"methods\":\"totp\",\"expires_in\":300}}",
+     "outcome": "mfa", "mfa_token": "mfat_example-challenge-token", "methods": [], "enrollment_required": false, "expires_in": 300},
+    {"name": "not_mfa_inactive_account", "status": 403, "body": "{\"detail\":\"Account is inactive\"}", "outcome": "forbidden"},
+    {"name": "not_mfa_other_code", "status": 403, "body": "{\"detail\":{\"code\":\"org_membership_suspended\",\"message\":\"Your membership in this organization is suspended\"}}", "outcome": "forbidden"},
+    {"name": "not_mfa_code_in_wrong_place", "status": 403, "body": "{\"code\":\"mfa_required\",\"mfa_token\":\"mfat_example-challenge-token\"}", "outcome": "forbidden"},
+    {"name": "not_mfa_non_json", "status": 403, "body": "<html>forbidden</html>", "outcome": "forbidden"},
+    {"name": "wrong_password", "status": 401, "body": "{\"detail\":\"Invalid credentials\"}", "outcome": "unauthorized"},
+    {"name": "tokens", "status": 200,
+     "body": "{\"access_token\":\"example-access\",\"refresh_token\":\"example-refresh\",\"token_type\":\"bearer\",\"expires_in\":900,\"user\":{\"id\":\"user-1\",\"email\":\"ana@example.com\"}}",
+     "outcome": "tokens"}
+  ],
+  "verify": {
+    "method": "POST",
+    "path": "/auth/mfa/verify",
+    "request": {"mfa_token": "mfat_example-challenge-token", "method": "totp", "code": "287082"},
+    "replies": [
+      {"name": "verified", "status": 200,
+       "body": "{\"access_token\":\"example-access\",\"refresh_token\":\"example-refresh\",\"token_type\":\"bearer\",\"expires_in\":900,\"user\":{\"id\":\"user-1\",\"email\":\"ana@example.com\"}}",
+       "outcome": "tokens", "access_token": "example-access", "refresh_token": "example-refresh", "user_id": "user-1"},
+      {"name": "wrong_code", "status": 401, "body": "{\"detail\":{\"code\":\"mfa_code_invalid\",\"message\":\"Invalid verification code\"}}", "outcome": "unauthorized", "code": "mfa_code_invalid"},
+      {"name": "challenge_expired", "status": 401, "body": "{\"detail\":{\"code\":\"mfa_challenge_invalid\",\"message\":\"The sign-in step has expired. Sign in again.\"}}", "outcome": "unauthorized", "code": "mfa_challenge_invalid"},
+      {"name": "refused_at_sign_in", "status": 403, "body": "{\"detail\":{\"code\":\"mfa_required\",\"message\":\"Multi-factor authentication required\"}}", "outcome": "mfa", "mfa_token": null},
+      {"name": "unavailable", "status": 503, "body": "{\"detail\":\"Service temporarily unavailable\"}", "outcome": "unavailable"}
+    ]
+  }
+}

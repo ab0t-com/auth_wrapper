@@ -191,6 +191,77 @@ class PermissionDeniedError(AuthError):
         return _insufficient_scope_challenge(self.details.get("required"))
 
 
+class MFARequired(PermissionDeniedError):
+    """0.1.7: the password was right, but the person's organization requires a second sign-in step (MFA).
+
+    Raised by `client.login` when the auth service answers a correct password with 403 and `detail.code`
+    `mfa_required` or `mfa_enrollment_required`, and by `client.verify_mfa` when the second step is refused. It is a
+    `PermissionDeniedError` (and so an `AuthError`), so code that caught the 0.1.6 403 still catches it.
+
+    - `mfa_token`: the short-lived token (5 minutes) that completes the sign-in with `client.verify_mfa`, or `None` when
+      the sign-in cannot continue here (the organization requires MFA and nothing usable is set up — an organization
+      admin has to help).
+    - `methods`: the second factors the person may use (`"totp"`, `"recovery_code"`, `"webauthn"`).
+    - `enrollment_required`: True when nothing is set up yet — the person sets up an authenticator app first (on the
+      organization's hosted sign-in page); `verify_mfa` cannot complete such a challenge.
+    - `expires_in`: seconds the `mfa_token` stays valid, when the service says.
+
+    The `mfa_token` is a credential: it is never in `str(exc)`, `to_dict()` or `details`.
+    """
+
+    error_code = "MFA_REQUIRED"
+    status_code = 403
+
+    def __init__(
+        self,
+        message: str = "Multi-factor authentication required",
+        *,
+        mfa_token: str | None = None,
+        methods: tuple[str, ...] | list[str] = (),
+        enrollment_required: bool = False,
+        expires_in: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.mfa_token: str | None = mfa_token
+        self.methods: tuple[str, ...] = tuple(methods)
+        self.enrollment_required: bool = enrollment_required
+        self.expires_in: int | None = expires_in
+
+    @property
+    def www_authenticate(self) -> str | None:
+        """No bearer challenge: a second sign-in step is not a missing scope."""
+        return None
+
+    def __repr__(self) -> str:
+        return (f"MFARequired(methods={self.methods!r}, enrollment_required={self.enrollment_required!r}, "
+                f"has_token={self.mfa_token is not None})")
+
+
+_MFA_CODES = ("mfa_required", "mfa_enrollment_required")
+
+
+def mfa_required_from_response(status_code: int, data: Any) -> MFARequired | None:
+    """0.1.7: the `MFARequired` a 403 body carries, or None when the body is not an MFA answer. Pure function.
+
+    Reads only `detail.code` (`mfa_required` / `mfa_enrollment_required`), `detail.mfa_token` (a non-empty string),
+    `detail.methods` (a list of strings) and `detail.expires_in` (an integer); anything else is ignored.
+    """
+    if status_code != 403 or not isinstance(data, dict):
+        return None
+    detail = data.get("detail")
+    if not isinstance(detail, dict) or detail.get("code") not in _MFA_CODES:
+        return None
+    token = detail.get("mfa_token")
+    raw_methods = detail.get("methods")
+    expires_in = detail.get("expires_in")
+    return MFARequired(
+        mfa_token=token if isinstance(token, str) and token else None,
+        methods=tuple(m for m in raw_methods if isinstance(m, str)) if isinstance(raw_methods, list) else (),
+        enrollment_required=detail.get("code") == "mfa_enrollment_required",
+        expires_in=expires_in if isinstance(expires_in, int) and not isinstance(expires_in, bool) else None,
+    )
+
+
 class InsufficientScopeError(AuthError):
     """Token lacks required scope.
 

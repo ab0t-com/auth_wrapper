@@ -125,9 +125,12 @@ class TestValidateApiKeyClient:
                 })
             )
             async with httpx.AsyncClient() as client:
-                result = await validate_api_key(client, auth_config, "some_key")
+                # since 0.1.7: a reply with no `valid` decision is "could not evaluate" → AuthServiceError
+                # (503), never a valid key. Fail-closed kept.
+                from ab0t_auth.errors import AuthServiceError
 
-            assert result.valid is False  # Fail-closed, not True
+                with pytest.raises(AuthServiceError):
+                    await validate_api_key(client, auth_config, "some_key")
 
     @pytest.mark.asyncio
     async def test_error_field_captured_on_success_path(self, auth_config):
@@ -172,17 +175,21 @@ class TestValidateApiKeyClient:
 
     @pytest.mark.asyncio
     async def test_empty_response_body_defaults_to_invalid(self, auth_config):
-        """Empty JSON response → valid=False (fail-closed)."""
+        """Empty JSON response → still fail-closed, but as "could not check".
+
+        0.1.7: a 2xx with no JSON-boolean `valid` is no answer, so it raises AuthServiceError (the guard answers 503,
+        never caches it) instead of returning valid=False (a 401 "invalid key" for what was an upstream fault). Still
+        refused. Name kept from 0.1.6; the full matrix is in test_decision_reply_strict_0_1_7.py.
+        """
+        from ab0t_auth.errors import AuthServiceError
+
         with respx.mock:
             respx.post(API_KEY_ENDPOINT).mock(
                 return_value=httpx.Response(200, json={})
             )
             async with httpx.AsyncClient() as client:
-                result = await validate_api_key(client, auth_config, "some_key")
-
-            assert result.valid is False
-            assert result.user_id is None
-            assert result.permissions == ()
+                with pytest.raises(AuthServiceError):
+                    await validate_api_key(client, auth_config, "some_key")
 
     @pytest.mark.asyncio
     async def test_sql_injection_payload_rejected(self, auth_config):
@@ -313,9 +320,11 @@ class TestValidateTokenFailClosed:
                 })
             )
             async with httpx.AsyncClient() as client:
-                result = await validate_token(client, auth_config, "some_token")
+                # since 0.1.7: missing `valid` → AuthServiceError (503), never a valid token. Fail-closed kept.
+                from ab0t_auth.errors import AuthServiceError
 
-            assert result.valid is False  # Fail-closed
+                with pytest.raises(AuthServiceError):
+                    await validate_token(client, auth_config, "some_token")
 
     @pytest.mark.asyncio
     async def test_explicit_valid_true_accepted(self, auth_config):

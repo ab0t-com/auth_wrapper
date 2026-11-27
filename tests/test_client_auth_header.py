@@ -113,6 +113,7 @@ class TestBearerPrefixHandling:
         """validate_token with Bearer prefix - should NOT double it."""
         mock_response = MagicMock()
         mock_response.json.return_value = {
+            "valid": True,  # since 0.1.7: a real reply carries the decision; without it the client raises 503
             "user_id": "user_123",
             "email": "test@example.com",
             "org_id": "org_abc",
@@ -139,6 +140,7 @@ class TestBearerPrefixHandling:
         """validate_token without Bearer prefix - should add it."""
         mock_response = MagicMock()
         mock_response.json.return_value = {
+            "valid": True,  # since 0.1.7: a real reply carries the decision; without it the client raises 503
             "user_id": "user_123",
             "email": "test@example.com",
             "org_id": "org_abc",
