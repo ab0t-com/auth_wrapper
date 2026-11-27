@@ -67,7 +67,7 @@ pip install git+https://github.com/ab0t-com/auth_wrapper.git
 ### Pinned Release (Recommended)
 
 ```bash
-pip install "ab0t-auth @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.5"
+pip install "ab0t-auth @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.6"
 ```
 
 > Not on PyPI. We do not publish `ab0t-auth` to PyPI; a package of that name there is not ours. Install from GitHub as shown.
@@ -75,7 +75,7 @@ pip install "ab0t-auth @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.5
 ### With All Dependencies
 
 ```bash
-pip install "ab0t-auth[dev] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.5"  # Includes testing tools
+pip install "ab0t-auth[dev] @ git+https://github.com/ab0t-com/auth_wrapper.git@v0.1.6"  # Includes testing tools
 ```
 
 ### Verify Installation

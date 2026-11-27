@@ -251,7 +251,11 @@ class TestBearerPrefixEdgeCases:
             permission="resource.read",
         )
 
-        with pytest.raises(AuthServiceError) as exc_info:
+        # 2026-11-26 (0.1.6): no credential is a CLIENT fact (401, RFC 6750 §3.1), not an outage —
+        # TokenNotFoundError, same message. Was AuthServiceError (503).
+        from ab0t_auth.errors import TokenNotFoundError
+
+        with pytest.raises(TokenNotFoundError) as exc_info:
             await check_permission(mock_client, mock_config, token, request)
 
         assert "No credentials for permission check" in str(exc_info.value)

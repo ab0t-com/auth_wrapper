@@ -52,6 +52,7 @@ from ab0t_auth.dependencies import (
     require_permission,
 )
 from ab0t_auth.errors import (
+    AuthCheckError,  # 0.1.6: a non-bool callback return is a loud 500, not a silent deny
     AuthError,
     AuthServiceError,
     PermissionDeniedError,
@@ -323,9 +324,10 @@ class TestCheckCallbackValidation:
             """Bug: returns user instead of bool."""
             return user  # type: ignore
 
-        # SECURITY FIX: Non-bool returns are now treated as False
-        # This prevents accidental authorization bypass from developer mistakes
-        with pytest.raises(PermissionDeniedError):
+        # SECURITY FIX: Non-bool returns never authorize. 0.1.6: still fail-CLOSED, but a
+        # loud 500 (AuthCheckError, logged) instead of a silent 403 — a developer mistake must be seen. Was
+        # PermissionDeniedError (same note on the 5 tests below).
+        with pytest.raises(AuthCheckError):
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -345,8 +347,8 @@ class TestCheckCallbackValidation:
             """Bug: returns string instead of bool."""
             return "yes"  # type: ignore
 
-        # SECURITY FIX: Non-bool returns are now treated as False
-        with pytest.raises(PermissionDeniedError):
+        # SECURITY FIX: Non-bool returns never authorize (0.1.6: loud 500, see the note above).
+        with pytest.raises(AuthCheckError):
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -365,7 +367,7 @@ class TestCheckCallbackValidation:
         def empty_string_callback(user: AuthenticatedUser, request: Request) -> str:
             return ""  # type: ignore
 
-        with pytest.raises(PermissionDeniedError):
+        with pytest.raises(AuthCheckError):  # 0.1.6: non-bool → loud 500 (see the note above)
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -384,7 +386,7 @@ class TestCheckCallbackValidation:
         def zero_callback(user: AuthenticatedUser, request: Request) -> int:
             return 0  # type: ignore
 
-        with pytest.raises(PermissionDeniedError):
+        with pytest.raises(AuthCheckError):  # 0.1.6: non-bool → loud 500 (see the note above)
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -403,8 +405,8 @@ class TestCheckCallbackValidation:
         def one_callback(user: AuthenticatedUser, request: Request) -> int:
             return 1  # type: ignore
 
-        # SECURITY FIX: Non-bool returns are now treated as False
-        with pytest.raises(PermissionDeniedError):
+        # SECURITY FIX: Non-bool returns never authorize (0.1.6: loud 500, see the note above).
+        with pytest.raises(AuthCheckError):
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -423,7 +425,7 @@ class TestCheckCallbackValidation:
         def none_callback(user: AuthenticatedUser, request: Request) -> None:
             return None  # type: ignore
 
-        with pytest.raises(PermissionDeniedError):
+        with pytest.raises(AuthCheckError):  # 0.1.6: non-bool → loud 500 (see the note above)
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -442,9 +444,11 @@ class TestCheckCallbackValidation:
         def crashing_callback(user: AuthenticatedUser, request: Request) -> bool:
             raise ValueError("Database connection failed")
 
-        # SECURITY FIX: Exceptions are now caught and treated as False
-        # This prevents 500 errors and ensures fail-closed behavior
-        with pytest.raises(PermissionDeniedError):
+        # 0.1.6:a crashing check is still fail-CLOSED, but no longer a silent policy deny — a
+        # programming error is a static 500 (AuthCheckError), logged with the traceback. Was PermissionDeniedError.
+        from ab0t_auth.errors import AuthCheckError
+
+        with pytest.raises(AuthCheckError):
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -463,8 +467,11 @@ class TestCheckCallbackValidation:
         async def async_crashing_callback(user: AuthenticatedUser, request: Request) -> bool:
             raise ConnectionError("Auth service unreachable")
 
-        # SECURITY FIX: Exceptions are now caught and treated as False
-        with pytest.raises(PermissionDeniedError):
+        # 0.1.6:an infrastructure exception from a check is a static 503
+        # (PermissionCheckUnavailableError) — "could not evaluate", never a policy deny. Was PermissionDeniedError.
+        from ab0t_auth.errors import PermissionCheckUnavailableError
+
+        with pytest.raises(PermissionCheckUnavailableError):
             await _run_auth_checks(
                 test_user,
                 mock_request,
@@ -963,7 +970,12 @@ class TestErrorInformationDisclosure:
         assert "admin:secret-feature" in str(error_dict)
 
     def test_permission_denied_shows_user_permissions(self) -> None:
-        """Test PermissionDeniedError can show user's permissions."""
+        """PermissionDeniedError no longer shows the user's permissions in the body (0.1.6).
+
+        This test used to PIN the disclosure it names. Since 0.1.6 the list stays on the exception
+        (`exc.user_permissions`, for server logs) and never reaches `to_dict()`; `required` is kept. Name kept so the
+        history is greppable.
+        """
         error = PermissionDeniedError(
             "Access denied",
             required_permission="admin:access",
@@ -972,10 +984,10 @@ class TestErrorInformationDisclosure:
 
         error_dict = error.to_dict()
 
-        # This reveals user's permissions (potential information disclosure)
-        assert "users:read" in str(error_dict) or "user_permissions" in error_dict.get(
-            "details", {}
-        )
+        assert "users:read" not in str(error_dict)
+        assert "user_permissions" not in error_dict.get("details", {})
+        assert error_dict.get("details", {}).get("required") == "admin:access"
+        assert error.user_permissions == ["users:read", "users:write"]
 
     def test_token_error_doesnt_leak_token(self) -> None:
         """Test token errors don't include the actual token."""
@@ -990,7 +1002,11 @@ class TestErrorInformationDisclosure:
         assert "Bearer" not in error_str
 
     def test_service_error_shows_url(self) -> None:
-        """Test AuthServiceError shows service URL."""
+        """AuthServiceError no longer shows the service URL in its body (0.1.6).
+
+        This test used to PIN the disclosure it names. The URL stays on the exception for logs; the
+        body is static. Name kept so the history is greppable.
+        """
         error = AuthServiceError(
             "Connection failed",
             service_url="https://internal-auth.company.local:8443/validate",
@@ -998,8 +1014,9 @@ class TestErrorInformationDisclosure:
 
         error_dict = error.to_dict()
 
-        # This reveals internal infrastructure (information disclosure)
-        assert "internal-auth.company.local" in str(error_dict)
+        assert "internal-auth.company.local" not in str(error_dict)
+        assert error_dict == {"error": "AUTH_SERVICE_ERROR", "message": "Service temporarily unavailable"}
+        assert error.service_url == "https://internal-auth.company.local:8443/validate"
 
 
 # =============================================================================

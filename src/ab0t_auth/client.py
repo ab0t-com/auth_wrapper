@@ -21,7 +21,8 @@ from ab0t_auth.core import (
     PermissionCheckResponse,
     TokenValidationResponse,
 )
-from ab0t_auth.errors import AuthServiceError, map_http_error
+from ab0t_auth.errors import AuthServiceError, TokenNotFoundError, map_http_error
+from ab0t_auth.http import CancellationSafeAsyncClient
 
 # =============================================================================
 # Helpers
@@ -76,6 +77,43 @@ def _is_true(value: Any) -> bool:
     return value is True
 
 
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    """The JSON object of a 2xx auth-service response, or AuthServiceError (0.1.6).
+
+    A 2xx whose body is not JSON (a proxy's HTML page, a truncated body) or not a JSON object (an array, a string) is
+    not an answer: it is an upstream failure → AuthServiceError (503, static body), never a bare ValueError /
+    AttributeError escaping as a 500, and never read as a decision. The cause is logged, not returned.
+    """
+    try:
+        data = response.json()
+    except ValueError as e:  # json.JSONDecodeError is a ValueError
+        raise AuthServiceError(
+            "Auth service returned a non-JSON response",
+            original_error=f"{type(e).__name__} (HTTP {response.status_code})",
+        ) from e
+    if not isinstance(data, dict):
+        raise AuthServiceError(
+            "Auth service returned a non-object JSON response",
+            original_error=f"JSON {type(data).__name__} (HTTP {response.status_code})",
+        )
+    return data
+
+
+def _access_token(data: dict[str, Any], response: httpx.Response) -> str:
+    """The `access_token` of a 2xx login / refresh answer, or AuthServiceError (0.1.6).
+
+    A 2xx without a usable token (missing, empty, not a string) is not an answer: an upstream failure → AuthServiceError
+    (503, static body; cause logged), never a bare KeyError escaping as a 500.
+    """
+    token = data.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise AuthServiceError(
+            "Auth service returned no access_token",
+            original_error=f"access_token {type(token).__name__} (HTTP {response.status_code})",
+        )
+    return token
+
+
 def _bearer_header(token: str) -> str:
     """Authorization value to forward for a token that may or may not carry its scheme.
 
@@ -92,24 +130,36 @@ def _bearer_header(token: str) -> str:
 # =============================================================================
 
 
+DEFAULT_POOL_TIMEOUT = 5.0
+"""Seconds a request may wait for a free connection-pool slot before `httpx.PoolTimeout` (since 0.1.6)."""
+
+
 def create_http_client(
     *,
     timeout: float = 30.0,
     max_keepalive_connections: int = 10,
     max_connections: int = 100,
+    pool_timeout: float = DEFAULT_POOL_TIMEOUT,
 ) -> httpx.AsyncClient:
     """
     Create configured async HTTP client.
 
     Factory function - creates client with optimal settings for auth service.
+
+    Since 0.1.6 the client is a `CancellationSafeAsyncClient` (a subclass of `httpx.AsyncClient`): a caller
+    cancelled mid-request (e.g. by a client disconnect under starlette's BaseHTTPMiddleware) can no longer strand
+    a connection-pool slot, which over time made every auth call fail with `httpx.PoolTimeout`. The wait for a
+    pool slot is bounded by `pool_timeout` (never longer than `timeout`) so an exhausted pool fails fast instead
+    of holding the request for the full `timeout`. Every other setting is unchanged.
     """
-    return httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout),
+    return CancellationSafeAsyncClient(
+        timeout=httpx.Timeout(timeout, pool=min(pool_timeout, timeout)),
         limits=httpx.Limits(
             max_keepalive_connections=max_keepalive_connections,
             max_connections=max_connections,
         ),
         http2=True,
+        name="ab0t_auth",
     )
 
 
@@ -144,15 +194,18 @@ async def login(
             json=payload,
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
+        user_obj = data.get("user")
+        if not isinstance(user_obj, dict):
+            user_obj = {}
 
         return LoginResponse(
-            access_token=data["access_token"],
+            access_token=_access_token(data, response),
             refresh_token=data.get("refresh_token"),
             token_type=data.get("token_type", "Bearer"),
             expires_in=data.get("expires_in"),
-            user_id=data.get("user", {}).get("id") or data.get("user_id"),
-            email=data.get("user", {}).get("email") or data.get("email"),
+            user_id=user_obj.get("id") or data.get("user_id"),
+            email=user_obj.get("email") or data.get("email"),
             org_id=data.get("org_id"),
             permissions=_parse_permissions(data),
         )
@@ -183,10 +236,10 @@ async def refresh_token(
             json={"refresh_token": refresh_token_value},
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
 
         return LoginResponse(
-            access_token=data["access_token"],
+            access_token=_access_token(data, response),
             refresh_token=data.get("refresh_token"),
             token_type=data.get("token_type", "Bearer"),
             expires_in=data.get("expires_in"),
@@ -226,7 +279,7 @@ async def validate_token(
             headers={"Authorization": auth_header},
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
 
         return TokenValidationResponse(
             valid=_is_true(data.get("valid")),
@@ -268,7 +321,7 @@ async def validate_api_key(
             json={"api_key": api_key},
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
 
         return ApiKeyValidationResponse(
             valid=_is_true(data.get("valid")),
@@ -338,9 +391,12 @@ async def check_permission(
         elif api_key:
             headers = {"Authorization": f"Bearer {api_key}"}
         else:
-            raise AuthServiceError(
+            # 0.1.6: a missing credential is a CLIENT fact (nothing to ask auth with), not an outage → 401
+            # (RFC 6750 §3.1: a request that lacks authentication is answered 401). Was AuthServiceError: 403 up to
+            # 0.1.5 (the fallback deny), 503 for a moment in 0.1.6. Not caught by verify_permission's outage branch.
+            raise TokenNotFoundError(
                 "No credentials for permission check",
-                service_url=config.auth_url,
+                expected_header=config.header_name,
             )
 
         response = await client.post(
@@ -349,7 +405,7 @@ async def check_permission(
             headers=headers,
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
 
         return PermissionCheckResponse(
             allowed=_is_true(data.get("allowed")),
@@ -395,7 +451,7 @@ async def get_user_permissions(
             headers={"Authorization": auth_header},
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
 
         return _safe_permissions(data.get("permissions"))
 
@@ -431,7 +487,7 @@ async def fetch_jwks(
     try:
         response = await client.get(url)
         response.raise_for_status()
-        return response.json()
+        return _json_object(response)
 
     except httpx.HTTPStatusError as e:
         raise map_http_error(e.response.status_code, _http_error_message(e)) from e
@@ -457,7 +513,7 @@ async def fetch_openid_configuration(
     try:
         response = await client.get(url)
         response.raise_for_status()
-        return response.json()
+        return _json_object(response)
 
     except httpx.HTTPStatusError as e:
         raise map_http_error(e.response.status_code, _http_error_message(e)) from e
@@ -496,7 +552,7 @@ async def introspect_token(
             },
         )
         response.raise_for_status()
-        data = response.json()
+        data = _json_object(response)
 
         return IntrospectionResponse(
             active=_is_true(data.get("active")),

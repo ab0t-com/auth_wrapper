@@ -324,7 +324,9 @@ def test_auth_service_error_does_not_leak_internal_url():
         guard._initialized = True
         client = TestClient(_app(guard, require_auth(guard)))
         r = client.post("/accounts", headers={"X-API-Key": "ab0t_sk_anything"})
-    assert r.status_code == 401
+    # 2026-11-27 (0.1.6): auth answering 500 on API-key validation is an OUTAGE — static 503 (retryable),
+    # never 401 "invalid key". Was 401. The leak checks below are this test's point and still hold.
+    assert r.status_code == 503
     body = r.text
     assert (
         "auth.test.ab0t.com" not in body and "for url" not in body

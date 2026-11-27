@@ -9,13 +9,24 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 from typing import Any, Callable, Literal, ParamSpec, Sequence, TypeVar
 
 from fastapi import Request
+from starlette.exceptions import HTTPException as _StarletteHTTPException
 
 from ab0t_auth.core import AuthCheckCallable, AuthenticatedUser
-from ab0t_auth.errors import PermissionDeniedError, TokenNotFoundError
+from ab0t_auth.errors import (
+    SERVICE_UNAVAILABLE_MESSAGE,
+    AuthCheckError,
+    AuthServiceError,
+    PermissionDeniedError,
+    TokenInvalidError,
+    TokenNotFoundError,
+    _classify_check_exception,
+)
 from ab0t_auth.guard import AuthGuard
+from ab0t_auth.jwt import parse_token_header
 from ab0t_auth.middleware import get_user_from_request
 from ab0t_auth.permissions import (
     check_all_permissions,
@@ -27,6 +38,24 @@ from ab0t_auth.permissions import (
 
 P = ParamSpec("P")
 T = TypeVar("T")
+
+_logger = logging.getLogger("ab0t_auth.decorators")
+
+
+def _raise_if_unavailable(
+    result: Any, authorization: str | None = None, prefix: str = "Bearer"
+) -> None:
+    """0.1.6: an AuthResult flagged `unavailable` (auth unreachable while validating the credential, a JWKS outage) is
+    a 503 (AuthServiceError, static body), never the 401 "Authentication required". A credential that WAS presented
+    and rejected (a bearer token, or an API-key verdict) is 401 TokenInvalidError — RFC 6750 §3.1 `invalid_token` —
+    not the "no credentials" TokenNotFoundError the caller raises otherwise."""
+    if getattr(result, "unavailable", False) is True:
+        raise AuthServiceError(SERVICE_UNAVAILABLE_MESSAGE)
+    if parse_token_header(authorization or "", prefix) or getattr(result, "error_code", None) not in (
+        None,
+        "NO_CREDENTIALS",
+    ):
+        raise TokenInvalidError("Invalid credentials")
 
 
 # =============================================================================
@@ -46,6 +75,10 @@ async def _run_auth_checks(
     Run authorization checks and raise PermissionDeniedError on failure.
 
     Supports both sync and async check callbacks.
+    0.1.6: a callback that RAISES is classified like the FastAPI dependencies do (ab0t_auth.dependencies
+    ._run_auth_checks): its own AuthError / HTTPException propagates; infrastructure failure → 503
+    (PermissionCheckUnavailableError); anything else → 500 (AuthCheckError, static body instead of a bare traceback
+    500); logged with the traceback; another check's real answer still wins.
     """
     all_checks: list[AuthCheckCallable] = []
 
@@ -57,12 +90,42 @@ async def _run_auth_checks(
     if not all_checks:
         return  # No checks to run
 
+    unevaluated: tuple[Exception, Exception | None] | None = None  # (classified error, original) of the first failed check
     for check_fn in all_checks:
         # Support both sync and async checks
-        if asyncio.iscoroutinefunction(check_fn):
-            result = await check_fn(user, request)
-        else:
-            result = check_fn(user, request)
+        try:
+            if asyncio.iscoroutinefunction(check_fn):
+                result = await check_fn(user, request)
+            else:
+                result = check_fn(user, request)
+        except Exception as e:
+            classified = _classify_check_exception(e, (_StarletteHTTPException,))
+            if classified is e:
+                raise  # the callback's own deliberate answer (AuthError / HTTPException)
+            _logger.error(
+                "Check callback '%s' raised %s; the check could not be evaluated (answered %s, not a deny)",
+                getattr(check_fn, "__name__", repr(check_fn)),
+                type(e).__name__,
+                classified.status_code,
+                exc_info=True,
+            )
+            if unevaluated is None:
+                unevaluated = (classified, e)
+            continue
+
+        if not isinstance(result, bool):
+            # 0.1.6: a non-bool return is a bug in the callback, not an answer — refused LOUDLY (500 AuthCheckError,
+            # logged at ERROR), never read as False (a silent 403) or, in the decorators, as truthy (an allow). Like a
+            # raised exception it does not hide another check's real answer.
+            _logger.error(
+                "Check callback '%s' returned non-bool type '%s'; the check could not be evaluated (answered 500). "
+                "Check callbacks MUST return bool.",
+                getattr(check_fn, "__name__", repr(check_fn)),
+                type(result).__name__,
+            )
+            if unevaluated is None:
+                unevaluated = (AuthCheckError(), None)
+            continue
 
         # Short-circuit for "any" mode on success
         if check_mode == "any" and result:
@@ -71,6 +134,10 @@ async def _run_auth_checks(
         # Short-circuit for "all" mode on failure
         if check_mode == "all" and not result:
             raise PermissionDeniedError(check_error)
+
+    # A check could not be evaluated and no other check decided → refuse as 503/500, never as a deny
+    if unevaluated is not None:
+        raise unevaluated[0] from unevaluated[1]
 
     # If we get here in "any" mode, no check passed
     if check_mode == "any":
@@ -149,6 +216,7 @@ def protected(
                 result = await guard.authenticate(authorization, api_key)
 
                 if not result.success or result.user is None:
+                    _raise_if_unavailable(result, authorization, guard.config.header_prefix)
                     raise TokenNotFoundError(
                         "Authentication required",
                         expected_header=guard.config.header_name,
@@ -216,6 +284,7 @@ def permission_required(
                 result = await guard.authenticate(authorization, api_key)
 
                 if not result.success or result.user is None:
+                    _raise_if_unavailable(result, authorization, guard.config.header_prefix)
                     raise TokenNotFoundError("Authentication required")
 
                 user = result.user
@@ -293,6 +362,7 @@ def permissions_required(
                 result = await guard.authenticate(authorization, api_key)
 
                 if not result.success or result.user is None:
+                    _raise_if_unavailable(result, authorization, guard.config.header_prefix)
                     raise TokenNotFoundError("Authentication required")
 
                 user = result.user
@@ -368,6 +438,7 @@ def role_required(
                 result = await guard.authenticate(authorization, api_key)
 
                 if not result.success or result.user is None:
+                    _raise_if_unavailable(result, authorization, guard.config.header_prefix)
                     raise TokenNotFoundError("Authentication required")
 
                 user = result.user
@@ -438,6 +509,7 @@ def permission_pattern_required(
                 result = await guard.authenticate(authorization, api_key)
 
                 if not result.success or result.user is None:
+                    _raise_if_unavailable(result, authorization, guard.config.header_prefix)
                     raise TokenNotFoundError("Authentication required")
 
                 user = result.user

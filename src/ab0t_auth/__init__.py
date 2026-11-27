@@ -39,6 +39,7 @@ from ab0t_auth.core import (
     TokenClaims,
 )
 from ab0t_auth.errors import (
+    AuthCheckError,
     AuthError,
     AuthServiceError,
     ClientAuthError,
@@ -47,6 +48,7 @@ from ab0t_auth.errors import (
     ConsentRequiredError,
     MeshTokenError,
     NoConnectionError,
+    PermissionCheckUnavailableError,
     PermissionDeniedError,
     ReauthenticateRequired,
     ScopeNotAllowedError,
@@ -55,6 +57,7 @@ from ab0t_auth.errors import (
     TokenNotFoundError,
 )
 from ab0t_auth.guard import AuthGuard
+from ab0t_auth.http import CancellationSafeAsyncClient, pool_stats
 from ab0t_auth.tenant import (
     OrgAccessDeniedError,
     Organization,
@@ -101,7 +104,7 @@ except ImportError:
     protected = _fastapi_not_installed
     permission_required = _fastapi_not_installed
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 __all__ = [
     # Core types
@@ -154,4 +157,9 @@ __all__ = [
     "TokenNotFoundError",
     "PermissionDeniedError",
     "AuthServiceError",
+    "PermissionCheckUnavailableError",
+    "AuthCheckError",
+    # Outbound HTTP (0.1.6)
+    "CancellationSafeAsyncClient",
+    "pool_stats",
 ]

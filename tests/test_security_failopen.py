@@ -220,22 +220,36 @@ class TestBug003PermissionFailOpen:
 
         The old code caught Exception which masked bugs. Now only
         AuthServiceError (network/service issues) is caught.
+
+        2026-11-26 (0.1.6): a non-JSON 200 FROM AUTH is now classified as an upstream fault
+        (AuthServiceError → "could not evaluate": denied + unavailable, a 503 at the route) — it used to escape as a
+        bare ValueError (500). The intent of this test is kept with a GENUINE programming error injected below.
         """
         with respx.mock:
-            # Return malformed response that will cause an error in parsing
             respx.post(PERMISSION_ENDPOINT).mock(
                 return_value=httpx.Response(200, text="not json")
             )
 
             async with httpx.AsyncClient() as client:
-                with pytest.raises(Exception):
-                    await verify_permission(
-                        client,
-                        auth_config,
-                        "fake_token",
-                        user_with_jwt_permissions,
-                        "admin:access",
-                    )
+                result = await verify_permission(
+                    client,
+                    auth_config,
+                    "fake_token",
+                    user_with_jwt_permissions,
+                    "admin:access",
+                )
+                assert result.allowed is False and result.unavailable is True  # fail closed, never a grant
+
+                with patch("ab0t_auth.permissions.check_permission_remote",
+                           AsyncMock(side_effect=TypeError("bug in the caller"))):
+                    with pytest.raises(TypeError):
+                        await verify_permission(
+                            client,
+                            auth_config,
+                            "fake_token",
+                            user_with_jwt_permissions,
+                            "admin:access",
+                        )
 
     @pytest.mark.asyncio
     async def test_permission_denied_server_side_but_in_jwt(

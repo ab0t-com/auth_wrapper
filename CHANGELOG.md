@@ -5,6 +5,224 @@ All notable changes to ab0t-auth will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-11-27
+
+Patch release: one reliability fix in the SDK's outbound HTTP client, and error-contract fixes that **every consumer
+can see on the wire**: an auth-service outage while validating an API key, a JWKS outage while verifying a JWT, or an
+outage during a server-mode permission check is now a **503** (it was a 401 / 403); a check callback that crashes or returns a non-bool is a **500** / **503** (it was a
+403 — or, for a truthy non-bool under the route decorators, an allow); a permission check with no credential is a
+**401**; an auth reply that is not JSON or has no `access_token` is a **503** (it was a bare 500); every 401 carries
+`WWW-Authenticate` (RFC 6750 §3: `invalid_token` when a credential was rejected) and a 403 for a missing scope /
+permission carries `error="insufficient_scope"`; and error bodies no longer carry the caller's permissions or scopes, the
+internal auth / JWKS URL, the raw transport error, PyJWT's error text or the auth service's free-text deny / reject
+reasons. No public signature is removed or changed;
+the new parameter and fields are optional. **No code change is required; nothing stops a service from starting.**
+Clients or monitors that treat a 403 from your service as "this caller may not do this" will now see a 503 (retry
+later) while auth is unreachable — read `migrations/v0.1.5-to-v0.1.6/MIGRATION.md` (rules F3–F19).
+
+### Fixed
+
+- **MEDIUM (error contract): an auth-service outage in a server-side permission check is a 503, not a 403**
+  (`permissions.py`, `dependencies.py`, `core.py`, `errors.py`). With `permission_check_mode="server"` and the default
+  `permission_fallback="deny"`, a `/permissions/check` that could not be answered (network error, timeout, auth 5xx)
+  made `require_permission` / `require_any_permission` / `require_all_permissions` / `require_auth_and_permission`
+  answer **403 "Permission check failed: auth service unavailable"** — an infrastructure failure presented as a policy
+  deny: callers stopped retrying, monitors counted it as an authorization problem. These dependencies now raise the new
+  `PermissionCheckUnavailableError` (a subclass of `AuthServiceError`): **503**, static body
+  `{"error": "AUTH_SERVICE_ERROR", "message": "Service temporarily unavailable"}` (no URL, no exception text; the
+  cause is logged). Still fail-closed: the request is refused. Direct callers of `verify_permission` /
+  `verify_any_permission` / `verify_all_permissions` still get a refusal (`allowed=False`, same `reason` text) and a
+  new flag `PermissionResult.unavailable=True` to tell it apart from a real deny. `permission_fallback="client"`
+  (decide from the token's claims during an outage, opt-in) is unchanged.
+- **MEDIUM (information disclosure): a 403 no longer echoes the caller's permission list** (`errors.py`).
+  `PermissionDeniedError(..., user_permissions=[...])` put the caller's FULL permission list in the response body
+  (`details.user_permissions`), on every 403 from the FastAPI dependencies, the decorators and the Flask extension —
+  telling any caller (and anything that logs responses) exactly what the credential can do. The body keeps
+  `details.required` (what was needed, like RFC 6750 `insufficient_scope`); the list stays on the exception as
+  `.user_permissions` for your own server-side logs. The constructor signature is unchanged.
+- **MEDIUM (information disclosure): an `AuthServiceError` body is static** (`errors.py`). `service_url` and
+  `original_error` went into `details`, so every 503 the library rendered (and every consumer that renders
+  `exc.to_dict()`) told the caller the internal auth URL and the raw transport error (`[Errno 111] Connection
+  refused`, a JWKS URL, ...); the descriptive message (`"Failed to validate API key"`) went too. `to_dict()` is now
+  exactly `{"error": "AUTH_SERVICE_ERROR", "message": "Service temporarily unavailable"}` (also for subclasses). The
+  URL and the cause stay on the exception (`.service_url`, `.original_error`; `.message` / `str(exc)` keep the
+  descriptive text) and are logged once when the error is created with them (structlog event `auth_service_error`,
+  logger `ab0t_auth`). Constructor signature unchanged.
+- **MEDIUM (information disclosure): `InsufficientScopeError` no longer echoes the token's scopes** (`errors.py`).
+  `details.provided` listed every scope of the credential. The body keeps `details.required`; the token's scopes
+  stay on the exception as `.token_scopes`. Constructor signature unchanged.
+- **MEDIUM (error contract): an auth reply that is not a JSON object is a static 503, not a bare 500** (`client.py`).
+  A 2xx from the auth service whose body was not JSON (a proxy's HTML page, a truncated body) raised a bare
+  `ValueError`, and a JSON array / string raised `AttributeError` — both escaped `verify_permission` (which handles
+  only `AuthServiceError`) as an unhandled 500; `fetch_jwks` / `fetch_openid_configuration` returned the non-object
+  as if it were a document. Every client function now raises `AuthServiceError` (503, static body; the cause is
+  logged): a server-mode permission check answers 503 (or decides from the claims under
+  `permission_fallback="client"`, as for any outage), API-key validation refuses as before.
+- **MEDIUM (error contract): a custom check callback that raises is never a silent 403** (`dependencies.py`,
+  `flask.py`, `decorators.py`, `errors.py`). The FastAPI dependencies and the Flask decorators caught any exception
+  from a `check=` / `checks=` callback and treated it as `False`, so a bug (`KeyError`) or an outage (a timeout
+  calling your tenant store) was answered **403** — and `optional_auth` silently downgraded the caller to anonymous.
+  Now, classified by cause: an `AuthError` or framework `HTTPException` the callback raises is its own answer and
+  propagates unchanged; an infrastructure failure (`TimeoutError`, `ConnectionError`, `httpx.RequestError`, an
+  `httpx.HTTPStatusError` >= 500) is `PermissionCheckUnavailableError` (**503**, static); anything else is the new
+  `AuthCheckError` (**500**, static `{"error": "AUTH_CHECK_ERROR", "message": "Internal server error"}`). Logged at
+  ERROR with the traceback. A real answer from another check still wins: `check_mode="any"` passes if another check
+  returns `True`; `"all"` denies (403) if another check returns `False`. The route decorators (`protected`,
+  `permission_required`, ...) let the raw exception escape before; they now classify the same way.
+- **LOW (error contract): a permission check with no credential is a 401, not an outage** (`client.py`).
+  `client.check_permission` with an empty token and no API key raised `AuthServiceError` "No credentials for
+  permission check" — answered 403 by the server-mode dependencies up to 0.1.5 (the fallback deny) and, under
+  `permission_fallback="client"`, decided from the token's claims. A missing credential is a client fact (RFC 6750
+  §3.1), not an unreachable auth service: it now raises `TokenNotFoundError` (401, same message), regardless of
+  `permission_fallback`, without calling auth. Reached when the caller was authenticated without a forwardable
+  credential (auth bypass mode, a guard subclass that reads a cookie) or a direct call passes none.
+- **MEDIUM (error contract): an auth outage while validating an API key is a 503, not a 401** (`guard.py`, `core.py`,
+  `middleware.py`, `decorators.py`, `flask.py`). `AuthGuard._authenticate_api_key` (and the Flask extension's) turned
+  every error from `/auth/validate-api-key` — network error, timeout, auth 5xx / 429 / other 4xx, an unusable 2xx, an
+  unexpected exception, a guard with no HTTP client — into a failed `AuthResult` with that error's code, and
+  `authenticate_or_raise` raised `TokenInvalidError`: **401 "invalid credential" while the truth was "could not
+  check"** — the same defect as the permission-check outage above, on the authentication side. Callers dropped valid keys; monitors counted an outage as
+  bad credentials. Those cases now return `AuthResult.service_unavailable()` (`unavailable=True`, static message), and
+  `authenticate_or_raise` / `require_*` / `get_current_user`, `AuthMiddleware` (on `require_auth_paths`), the route
+  decorators and the Flask decorators answer **503** `{"error": "AUTH_SERVICE_ERROR", "message": "Service
+  temporarily unavailable"}`. A real answer is unchanged: `{"valid": false}`, auth 401 / 403 → 401. Under Flask's
+  `auto_authenticate` and the middleware's non-required paths, a route that does not require auth keeps working
+  (the user is `None`), as before. `optional_auth` no longer downgrades such a caller to anonymous: it propagates the
+  503, as its docstring always said it does for `AuthServiceError`.
+- **LOW (RFC 6750 §3): every 401 carries `WWW-Authenticate`** (`errors.py`, `middleware.py`, `flask.py`). The library's
+  FastAPI exception handlers, `AuthMiddleware`'s default error handler and the Flask extension's handler now set
+  `WWW-Authenticate: Bearer` when no credential was presented (`TOKEN_NOT_FOUND`, §3.1: no error code) and
+  `WWW-Authenticate: Bearer error="invalid_token"` for any other 401. Static, never an `error_description`. The value is
+  `AuthError.www_authenticate` (None for non-401 errors) — use it in your own handlers.
+- **MEDIUM (information disclosure): a `JWKSFetchError` body is static** (`errors.py`). `jwks_url` went into
+  `details`, and the message carried the raw fetch error (`"Failed to fetch JWKS: <httpx error with the URL>"`).
+  `to_dict()` is now `{"error": "JWKS_FETCH_ERROR", "message": "Service temporarily unavailable"}`; `.jwks_url` /
+  `.message` keep the detail, logged once (`jwks_fetch_error`).
+- **MEDIUM (error contract): a login / refresh answer without a usable `access_token` is a static 503** (`client.py`).
+  `client.login` / `client.refresh_token` read `data["access_token"]`: a 2xx without it raised a bare `KeyError` (500),
+  an empty or non-string token was returned as if it were a token, and a non-object `user` raised `AttributeError`.
+  Now: `AuthServiceError` (503, static, cause logged); a non-object `user` is ignored.
+- **MEDIUM (error contract): a check callback that returns a non-bool is refused loudly (500)** (`dependencies.py`,
+  `flask.py`, `decorators.py`). The FastAPI dependencies and Flask read a non-bool (`None` from a missing `return`,
+  a string, an int, an object) as `False` → a silent 403; the route decorators read it as **truthy → allowed**. It is
+  a bug in the callback, not an answer: now `AuthCheckError` (500, static), logged at ERROR. As for a raised
+  exception, another check's real answer still wins (`"any"` + another `True` → allow; `"all"` + another `False` →
+  403).
+- **LOW (information disclosure): the auth service's deny reason no longer reaches the 403 body** (`permissions.py`).
+  A server-mode deny's free-text `reason` from `/permissions/check` became `PermissionResult.reason` and so the 403
+  `message` of every dependency / decorator (it can name orgs, roles, policy). The result's reason is now the static
+  `"Permission denied"`; the auth service's text is logged (`permission_denied_by_auth`, `auth_reason=`).
+- **MEDIUM (error contract): a JWKS outage while verifying a JWT is a 503, not a 401** (`jwt.py`, `guard.py`,
+  `flask.py`). PyJWT raises `PyJWKClientError` both for "the key set has no key for this `kid`" (a bad token) and for
+  "the key set could not be fetched / is unusable" (an outage); the library mapped both to `JWKSFetchError`, the guard
+  turned it into a failed result, and `authenticate()` collapsed it into "no credentials" → **401 TOKEN_NOT_FOUND**
+  while the JWKS endpoint was down. `CooldownPyJWKClient` now classifies by WHERE it failed, not by message text: a
+  failure to obtain the set (fetch error, timeout, non-JSON, empty or invalid set) raises the new
+  `ab0t_auth.jwt.JWKSUnavailableError` (a `PyJWKClientError` subclass, so existing handlers still catch it); an
+  unknown `kid` in a readable set stays a plain `PyJWKClientError`. Inside the refetch cooldown after a FAILED refetch
+  an unknown `kid` is also "unavailable" (the set may be stale). `validate_token_local` maps the first to
+  `JWKSFetchError` (and PyJWT's own `PyJWKClientConnectionError` too) and an unknown kid to `TokenInvalidError`
+  (`reason="unknown_kid"`); the guard / Flask return `AuthResult.service_unavailable()` → **503** static on every
+  surface. A JWT that could not be checked is never reported as "no / bad credentials", also when an API key beside it
+  is rejected (503); a valid API key beside it still authenticates.
+- **LOW (information disclosure): JWT errors carry static messages** (`jwt.py`, `errors.py`). `TokenExpiredError(str(e))`
+  and `map_jwt_error` used PyJWT's text as the message (`"Signature has expired"`, `"Invalid audience"`, decode errors),
+  and `decode_token_unverified` put it in `details.reason`. Messages are now `"Token has expired"` / `"Invalid token"`;
+  `reason` keeps the static classification (`invalid_signature`, `malformed_token`, `invalid_audience`,
+  `invalid_issuer`, now by exception type first, message text only as the fallback). PyJWT's text is logged
+  (`jwt_rejected`). Same for a rejected API key: the auth service's `{"error": ...}` text no longer becomes the 401
+  message (`"Invalid API key"`; logged as `auth_error=`).
+- **LOW (RFC 6750 §3.1): a rejected credential gets `error="invalid_token"`; a missing scope gets
+  `error="insufficient_scope"`** (`guard.py`, `middleware.py`, `decorators.py`, `flask.py`, `errors.py`). A rejected
+  bearer token (expired, bad signature, unknown kid, wrong audience, malformed) answered 401 `TOKEN_NOT_FOUND` with the
+  "no credentials" challenge on every surface, and the Flask extension did the same for a rejected API key. Now:
+  401 `TOKEN_INVALID` "Invalid token" (Flask: "Invalid credentials") with `WWW-Authenticate: Bearer
+  error="invalid_token"`; no credential at all keeps `TOKEN_NOT_FOUND` / `Bearer`. A 403 that names what was required
+  (`PermissionDeniedError(required_permission=...)`, `InsufficientScopeError`) now carries `WWW-Authenticate: Bearer
+  error="insufficient_scope", scope="<required>"` (`scope` only when it is unambiguous valid scope-tokens — a
+  comma-joined "one of" list is sent without it). A deny that names nothing (a custom check, a tenant rule) has no
+  challenge.
+
+- **HIGH (availability): the auth client can no longer strand connection-pool slots when a request is cancelled**
+  (`client.py`, new `http.py`). httpcore 1.0.9 (the current release; also reproduced with httpx 0.28.1 + anyio 4.16)
+  can leave a pool slot marked busy forever when a caller's cancellation lands at a particular instant inside a
+  request. The guard keeps one client for the life of the process and uses it inside the request for every API-key
+  validation and every server-mode permission check, and starlette's `BaseHTTPMiddleware` cancels the endpoint
+  whenever the HTTP client disconnects. Over enough disconnects the pool filled with dead slots and **every** auth
+  call raised `httpx.PoolTimeout` (requests refused, fail-closed) until the process was restarted. Upgrading
+  httpx/httpcore/anyio does not fix it. `create_http_client()` now returns a `CancellationSafeAsyncClient`: each
+  non-streaming request runs in its own task behind `asyncio.shield`, so the cancelled caller returns at once while
+  the request finishes (or hits its own timeout) and returns its slot normally. Trade-off: a request whose caller
+  was cancelled still completes upstream (auth reads are idempotent). Streaming requests are passed through
+  unchanged.
+- **MEDIUM: an exhausted pool fails fast.** The wait for a free pool slot was the full request timeout (30 s), so
+  once the pool was full every auth call hung 30 s before failing. It is now 5 s (`pool_timeout=`, never longer than
+  `timeout`), and a `PoolTimeout` logs `http_pool_exhausted` on the `ab0t_auth.http` logger with the pool's
+  connection counts.
+
+### Added
+
+- `ab0t_auth.CancellationSafeAsyncClient` (a subclass of `httpx.AsyncClient`; accepts every `httpx.AsyncClient`
+  argument plus `name=` for logs) and `ab0t_auth.pool_stats(client)`. Use them for your own long-lived clients.
+- `create_http_client(..., pool_timeout=5.0)` (keyword-only, optional) and `ab0t_auth.client.DEFAULT_POOL_TIMEOUT`.
+- `ab0t_auth.PermissionCheckUnavailableError` (subclass of `AuthServiceError`, 503, static message).
+- `PermissionResult.unavailable` (bool, default `False`, appended last — positional construction is unchanged) and
+  `PermissionResult.service_unavailable(permission)`. `verify_any_permission` sets it only when no permission was
+  allowed and at least one could not be evaluated; `verify_all_permissions` returns the first refusal, flag included.
+- `PermissionDeniedError.user_permissions` (attribute; server-side only, never rendered).
+- `ab0t_auth.AuthCheckError` (500, static message) and `ab0t_auth.errors.SERVICE_UNAVAILABLE_MESSAGE`.
+- `AuthServiceError.service_url` / `.original_error` and `InsufficientScopeError.token_scopes` (attributes;
+  server-side only, never rendered).
+- `AuthResult.unavailable` (bool, default `False`, appended last — positional construction is unchanged) and
+  `AuthResult.service_unavailable()`.
+- `AuthError.www_authenticate` (the RFC 6750 challenge for a 401, else `None`; `PermissionDeniedError` /
+  `InsufficientScopeError` return the `insufficient_scope` challenge) and `JWKSFetchError.jwks_url`.
+- `ab0t_auth.jwt.JWKSUnavailableError` (subclass of `PyJWKClientError`).
+
+### Changed (visible on the wire)
+
+- Server-mode permission dependencies during an auth outage: `403` → `503`
+  `{"error": "AUTH_SERVICE_ERROR", "message": "Service temporarily unavailable"}`.
+- `PermissionDeniedError.to_dict()["details"]`: `{"required": ..., "user_permissions": [...]}` → `{"required": ...}`.
+  `details` is still omitted when nothing was required.
+- `AuthServiceError.to_dict()`: `{"error": "AUTH_SERVICE_ERROR", "message": <descriptive>, "details": {"service_url",
+  "original_error"}}` → `{"error": "AUTH_SERVICE_ERROR", "message": "Service temporarily unavailable"}`.
+- `InsufficientScopeError.to_dict()["details"]`: `{"required", "provided"}` → `{"required"}`.
+- Auth 2xx that is not a JSON object: unhandled 500 → 503 `AUTH_SERVICE_ERROR`.
+- A check callback that raises: 403 `PERMISSION_DENIED` (or anonymous under `optional_auth`; a raw 500 under the
+  decorators) → 500 `AUTH_CHECK_ERROR` / 503 `AUTH_SERVICE_ERROR` / the callback's own exception.
+- Server-mode permission check with no credential: 403 (or the claims' answer under `permission_fallback="client"`)
+  → 401 `TOKEN_NOT_FOUND`.
+- API key that cannot be validated (auth outage): 401 `TOKEN_INVALID` (`details.reason` = the error code) → 503
+  `AUTH_SERVICE_ERROR`. `AuthResult.error_code` for those cases: `AUTH_SERVICE_ERROR` / `RATE_LIMIT_EXCEEDED` /
+  `AUTH_ERROR` / `API_KEY_ERROR` / `NOT_INITIALIZED` → `AUTH_SERVICE_ERROR` (with `unavailable=True`).
+- Every 401: + `WWW-Authenticate: Bearer` / `Bearer error="invalid_token"`.
+- `JWKSFetchError.to_dict()`: `{"error", "message": <raw fetch error>, "details": {"jwks_url"}}` → static.
+- Login / refresh 2xx without a usable `access_token`: `KeyError` (or an empty token) → `AuthServiceError` (503).
+- A check callback returning a non-bool: 403 (allow under the route decorators) → 500 `AUTH_CHECK_ERROR`.
+- A server-mode deny's 403 `message`: the auth service's `reason` text → `"Permission denied"`.
+- A JWT while the JWKS endpoint is down: 401 `TOKEN_NOT_FOUND` → 503 `AUTH_SERVICE_ERROR`.
+- A rejected bearer token: 401 `TOKEN_NOT_FOUND` "No valid authentication credentials provided", `Bearer` → 401
+  `TOKEN_INVALID` "Invalid token", `Bearer error="invalid_token"`. Flask, any rejected credential: same, "Invalid
+  credentials". `AuthResult.error_code` is unchanged (`NO_CREDENTIALS` after a rejected JWT).
+- A JWT with an unknown `kid`: `validate_token_local` raises `TokenInvalidError(reason="unknown_kid")` (was
+  `JWKSFetchError`).
+- A 403 naming a missing permission / scope: + `WWW-Authenticate: Bearer error="insufficient_scope"[, scope=...]`.
+- JWT error messages / a rejected API key's message: PyJWT's / the auth service's text → static.
+
+### Unchanged
+
+- The refusal `reason` text on an outage (`"Permission check failed: auth service unavailable"`) — services that
+  matched on it keep working; prefer `result.unavailable`.
+- `permission_fallback="client"`, client-mode checks (and their deny messages), and 401 for missing/invalid
+  credentials (now with the `WWW-Authenticate` challenge).
+- Tests that patch `verify_permission` / `verify_any_permission` / `verify_all_permissions` with a double that has no
+  `unavailable` field (or a `MagicMock`) keep their 0.1.5 answer: the dependencies read the flag as
+  `getattr(result, "unavailable", False) is True`.
+- Every other client default: timeout 30 s (connect/read/write), 100 connections, 10 keep-alive, HTTP/2 enabled. The
+  object is still an `httpx.AsyncClient` (`isinstance` holds), `guard._http_client` keeps its name, and the Flask
+  extension's per-call client works as before.
+
 ## [0.1.5] - 2026-10-16
 
 Patch release: four fixes found by an adversarial test pass on 0.1.4. No public signature is removed or changed; the

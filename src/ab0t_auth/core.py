@@ -346,6 +346,11 @@ class AuthResult:
     user: AuthenticatedUser | None = None
     error_code: str | None = None
     error_message: str | None = None
+    #: 0.1.6: True when the credential could NOT be evaluated (the auth service was unreachable / 5xx / answered
+    #: something unusable while validating an API key) — still a refusal (`success` is False, fail-closed), but an
+    #: infrastructure failure, not "bad credential": `authenticate_or_raise`, the middleware and the Flask / route
+    #: decorators answer it 503 (AuthServiceError), never 401. Appended last: positional use is unchanged.
+    unavailable: bool = False
 
     @classmethod
     def ok(cls, user: AuthenticatedUser) -> "AuthResult":
@@ -357,6 +362,12 @@ class AuthResult:
         """Create failed result."""
         return cls(success=False, error_code=code, error_message=message)
 
+    @classmethod
+    def service_unavailable(cls) -> "AuthResult":
+        """0.1.6: the credential could not be evaluated (refused; `unavailable=True`; static message)."""
+        return cls(success=False, error_code="AUTH_SERVICE_ERROR",
+                   error_message="Service temporarily unavailable", unavailable=True)
+
 
 @dataclass(frozen=True, slots=True)
 class PermissionResult:
@@ -365,6 +376,10 @@ class PermissionResult:
     allowed: bool
     permission: str
     reason: str | None = None
+    #: 0.1.6: True when the check could NOT be evaluated (the auth service was unreachable / 5xx) — still a refusal
+    #: (`allowed` is False, fail-closed), but an infrastructure failure, not a policy answer: the FastAPI dependencies
+    #: answer it 503 (PermissionCheckUnavailableError), never 403. Appended last: positional use is unchanged.
+    unavailable: bool = False
 
     @classmethod
     def grant(cls, permission: str) -> "PermissionResult":
@@ -375,3 +390,9 @@ class PermissionResult:
     def deny(cls, permission: str, reason: str) -> "PermissionResult":
         """Create denied result."""
         return cls(allowed=False, permission=permission, reason=reason)
+
+    @classmethod
+    def service_unavailable(cls, permission: str) -> "PermissionResult":
+        """0.1.6: the check could not be evaluated (refused; `unavailable=True`)."""
+        return cls(allowed=False, permission=permission,
+                   reason="Permission check failed: auth service unavailable", unavailable=True)

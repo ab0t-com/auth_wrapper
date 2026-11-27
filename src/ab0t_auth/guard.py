@@ -43,8 +43,12 @@ from ab0t_auth.core import (
     TokenType,
 )
 from ab0t_auth.errors import (
+    SERVICE_UNAVAILABLE_MESSAGE,
     AuthError,
+    AuthServiceError,
     ConfigurationError,
+    JWKSFetchError,
+    TokenExpiredError,
     TokenInvalidError,
     TokenNotFoundError,
 )
@@ -309,6 +313,7 @@ class AuthGuard:
             await self.initialize()
 
         timer = Timer().start()
+        jwt_unavailable = False
         # Pass `fresh` only when set, so a subclass overriding the (internal) one-argument methods keeps working.
         extra: dict[str, Any] = {"fresh": True} if fresh else {}
 
@@ -329,6 +334,9 @@ class AuthGuard:
 
             if result.success:
                 return result
+            # 0.1.6: the JWT could not be evaluated (JWKS outage) — remembered, so it is never reported as "no / bad
+            # credentials" below
+            jwt_unavailable = getattr(result, "unavailable", False) is True
 
         # Try API key authentication
         if api_key and self._config.enable_api_key_auth:
@@ -345,7 +353,14 @@ class AuthGuard:
             )
             self._metrics.record_auth_attempt(result.success)
 
+            if not result.success and jwt_unavailable and getattr(result, "unavailable", False) is not True:
+                # 0.1.6: the key was rejected but the JWT beside it could not be checked — no verdict is possible
+                return AuthResult.service_unavailable()
             return result
+
+        if jwt_unavailable:
+            # 0.1.6: a JWT that could not be checked (JWKS outage) is a 503, not "no credentials" (401)
+            return AuthResult.service_unavailable()
 
         # No valid credentials
         return AuthResult.fail(
@@ -371,7 +386,14 @@ class AuthGuard:
             result = await self.authenticate(authorization, api_key)
 
         if not result.success or result.user is None:
+            if getattr(result, "unavailable", False) is True:
+                # 0.1.6: the credential could not be evaluated (auth unreachable / 5xx) — 503, not a 401 verdict
+                raise AuthServiceError(SERVICE_UNAVAILABLE_MESSAGE)
             if result.error_code == "NO_CREDENTIALS":
+                if parse_token_header(authorization or "", self._config.header_prefix):
+                    # 0.1.6: a bearer token WAS presented and rejected — RFC 6750 §3.1 invalid_token (401), not the
+                    # "no credentials" challenge. Static message; the reason was logged during validation.
+                    raise TokenInvalidError("Invalid token")
                 raise TokenNotFoundError(
                     result.error_message or "Authentication required",
                     expected_header=self._config.header_name,
@@ -437,6 +459,17 @@ class AuthGuard:
 
             return AuthResult.ok(user)
 
+        except JWKSFetchError as e:
+            # 0.1.6: the key set could not be obtained (JWKS outage) — the token could not be evaluated → unavailable
+            # (503), never a 401. (An unknown kid is a TokenInvalidError, below.)
+            log_token_validation(
+                self._logger,
+                valid=False,
+                method="jwt",
+                error=str(e),
+            )
+            return AuthResult.service_unavailable()
+
         except AuthError as e:
             log_token_validation(
                 self._logger,
@@ -468,7 +501,9 @@ class AuthGuard:
         refuses this request (fail closed). `fresh=True` skips the cache read.
         """
         if not self._http_client:
-            return AuthResult.fail("NOT_INITIALIZED", "AuthGuard not initialized")
+            # 0.1.6: nothing to validate WITH is a server-side failure, not a bad key → unavailable (503), not 401
+            self._logger.error("API key validation unavailable", reason="AuthGuard not initialized (no HTTP client)")
+            return AuthResult.service_unavailable()
 
         # Compatibility: some services running <= 0.1.3 wrap this method to cache API keys in self._token_cache, and
         # stand down once this method's own source refers to _token_cache. This method now caches API-key answers
@@ -489,9 +524,12 @@ class AuthGuard:
                     cache.set(api_key, response)
 
             if not response.valid:
+                # 0.1.6: static — `response.error` is the auth service's free text; it goes to the log, not the 401
+                if response.error:
+                    self._logger.info("API key rejected", auth_error=response.error)
                 return AuthResult.fail(
                     "INVALID_API_KEY",
-                    response.error or "Invalid API key",
+                    "Invalid API key",
                 )
 
             if not response.user_id:
@@ -511,12 +549,20 @@ class AuthGuard:
 
             return AuthResult.ok(user)
 
-        except AuthError as e:
+        except (TokenInvalidError, TokenExpiredError) as e:
+            # a verdict about the credential itself
             return AuthResult.fail(e.code, e.message)
+        except AuthError as e:
+            # 0.1.6: validate_api_key raises only when it got NO answer (network error, timeout, auth 5xx / 429 / other
+            # 4xx, an unusable 2xx) — the key could not be evaluated. That is a 503 (AuthResult.unavailable), never a
+            # 401 "invalid key" (was: AuthResult.fail(e.code, ...) → TokenInvalidError). Cause logged, not returned.
+            self._logger.warning("API key validation unavailable", error_code=e.code, error=str(e))
+            return AuthResult.service_unavailable()
         except Exception as e:
-            # the raw exception text is logged, never returned to the caller.
-            self._logger.warning("API key validation error", error=str(e))
-            return AuthResult.fail("API_KEY_ERROR", "API key validation failed")
+            # 0.1.6: an unexpected failure while validating is also "could not evaluate" → 503 (was 401 API_KEY_ERROR).
+            # The raw exception text is logged, never returned to the caller.
+            self._logger.error("API key validation error", error_type=type(e).__name__, error=str(e))
+            return AuthResult.service_unavailable()
 
     # =========================================================================
     # Authorization Methods

@@ -19,7 +19,13 @@ from typing import Any
 
 import httpx
 import jwt
+import structlog
 from jwt import PyJWKClient, PyJWKClientError
+
+try:  # PyJWT >= 2.7 types a transport failure of its own fetch; older versions only have PyJWKClientError
+    from jwt import PyJWKClientConnectionError as _PyJWKClientConnectionError
+except ImportError:  # pragma: no cover - PyJWT < 2.7
+    _PyJWKClientConnectionError = None  # type: ignore[assignment,misc]
 
 from ab0t_auth.cache import JWKSCache
 from ab0t_auth.core import AuthConfig, AuthenticatedUser, AuthMethod, TokenClaims, TokenType
@@ -69,9 +75,11 @@ def decode_token_unverified(token: str) -> TokenClaims:
         )
         return claims_to_token_claims(payload)
     except jwt.DecodeError as e:
+        # 0.1.6: static — PyJWT's text (it can quote the token) went into details.reason; it goes to the log only
+        structlog.get_logger("ab0t_auth").info("jwt_decode_failed", error_type=type(e).__name__, detail=str(e))
         raise TokenInvalidError(
             "Failed to decode token",
-            reason=str(e),
+            reason="malformed_token",
         ) from e
 
 
@@ -185,6 +193,17 @@ def build_jwks_url(config: AuthConfig) -> str:
     return f"{config.auth_url}/.well-known/jwks.json"
 
 
+class JWKSUnavailableError(PyJWKClientError):
+    """0.1.6: the JWK set could NOT be obtained (fetch failed, timed out, non-JSON / empty / invalid key set) — an
+    infrastructure failure, distinct from "the key set was read and has no key for this `kid`" (a bad token).
+
+    Raised by `CooldownPyJWKClient` around its OWN calls to `get_signing_keys()` — classified by WHERE it failed
+    (fetching the set vs. matching the kid), never by PyJWT's message text. A subclass of `PyJWKClientError`, so
+    existing `except PyJWKClientError` handlers still catch it. `validate_token_local` maps it to `JWKSFetchError`
+    (503, static); an unknown kid becomes `TokenInvalidError` (401).
+    """
+
+
 JWKS_UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS = 60.0
 """At most one forced JWKS refetch per minute for an unknown `kid` (was 30 s up to 0.1.3; matches the Go SDK)."""
 
@@ -213,19 +232,40 @@ class CooldownPyJWKClient(PyJWKClient):
             JWKS_UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS if refresh_cooldown is None else refresh_cooldown
         )
         self._ab0t_last_forced_refresh: float | None = None
+        # 0.1.6: did the last forced refetch FAIL? Inside its cooldown an unknown kid then cannot be judged (the set
+        # may be stale because of the outage) → JWKSUnavailableError, not "unknown kid".
+        self._ab0t_last_forced_refresh_failed: bool = False
+
+    def _ab0t_signing_keys(self, *, refresh: bool) -> Any:
+        """The signing keys, or JWKSUnavailableError when the set could not be obtained (any failure here is about
+        the KEY SET — transport, payload, no signing keys — never about the token)."""
+        try:
+            return self.get_signing_keys(refresh=refresh)
+        except JWKSUnavailableError:
+            raise
+        except Exception as e:
+            raise JWKSUnavailableError("JWKS key set could not be obtained") from e
 
     def get_signing_key(self, kid: str) -> Any:
-        signing_key = self.match_kid(self.get_signing_keys(), kid)
+        signing_key = self.match_kid(self._ab0t_signing_keys(refresh=False), kid)
         if signing_key:
             return signing_key
 
         now = time.monotonic()
         last = self._ab0t_last_forced_refresh
         if last is not None and now - last < self._ab0t_refresh_cooldown:
+            if self._ab0t_last_forced_refresh_failed:
+                raise JWKSUnavailableError("JWKS key set could not be refreshed (cooldown after a failed refetch)")
             raise PyJWKClientError("Unable to find a signing key that matches the token")
         self._ab0t_last_forced_refresh = now
 
-        signing_key = self.match_kid(self.get_signing_keys(refresh=True), kid)
+        try:
+            keys = self._ab0t_signing_keys(refresh=True)
+        except JWKSUnavailableError:
+            self._ab0t_last_forced_refresh_failed = True
+            raise
+        self._ab0t_last_forced_refresh_failed = False
+        signing_key = self.match_kid(keys, kid)
         if not signing_key:
             raise PyJWKClientError("Unable to find a signing key that matches the token")
         return signing_key
@@ -332,10 +372,20 @@ def validate_token_local(
         return claims_to_token_claims(payload)
 
     except jwt.ExpiredSignatureError as e:
-        raise TokenExpiredError(str(e)) from e
+        # 0.1.6: static message (was PyJWT's text); the detail goes to the log
+        structlog.get_logger("ab0t_auth").info("jwt_rejected", error_type=type(e).__name__, detail=str(e))
+        raise TokenExpiredError("Token has expired") from e
     except PyJWKClientError as e:
-        raise JWKSFetchError(str(e)) from e
+        if isinstance(e, JWKSUnavailableError) or (
+            _PyJWKClientConnectionError is not None and isinstance(e, _PyJWKClientConnectionError)
+        ):
+            # 0.1.6: the key set could not be obtained — an outage (503), not a verdict on the token
+            raise JWKSFetchError(str(e)) from e
+        # 0.1.6: the key set was read and has no key for this token's kid — a bad token (401). Was JWKSFetchError.
+        structlog.get_logger("ab0t_auth").info("jwt_rejected", error_type=type(e).__name__, detail=str(e))
+        raise TokenInvalidError("Invalid token", reason="unknown_kid") from e
     except jwt.PyJWTError as e:
+        structlog.get_logger("ab0t_auth").info("jwt_rejected", error_type=type(e).__name__, detail=str(e))
         raise map_jwt_error(e) from e
 
 

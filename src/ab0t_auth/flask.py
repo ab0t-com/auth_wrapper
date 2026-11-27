@@ -30,6 +30,7 @@ from contextvars import ContextVar
 from typing import Any, Callable, Literal, ParamSpec, Sequence, TypeVar
 
 from flask import Flask, Request, Response, g, jsonify, request
+from werkzeug.exceptions import HTTPException as _WerkzeugHTTPException
 
 from ab0t_auth.cache import (
     ApiKeyCache,
@@ -52,8 +53,14 @@ from ab0t_auth.core import (
     TokenType,
 )
 from ab0t_auth.errors import (
+    SERVICE_UNAVAILABLE_MESSAGE,
+    _classify_check_exception,
+    AuthCheckError,
     AuthError,
+    AuthServiceError,
+    JWKSFetchError,
     PermissionDeniedError,
+    TokenExpiredError,
     TokenInvalidError,
     TokenNotFoundError,
 )
@@ -79,6 +86,21 @@ T = TypeVar("T")
 # =============================================================================
 
 _current_user: ContextVar[AuthenticatedUser | None] = ContextVar("current_user", default=None)
+
+
+def _raise_if_auth_unavailable() -> None:
+    """0.1.6: why is there no user? (set by Ab0tAuth._authenticate_request)
+
+    - the credential could not be EVALUATED (auth unreachable while validating an API key, a JWKS outage) → 503
+      AuthServiceError (static body), never the 401 "Authentication required";
+    - a credential WAS presented and rejected → 401 TokenInvalidError, so the challenge is RFC 6750 §3.1
+      `Bearer error="invalid_token"` (not the "no credentials" challenge);
+    - otherwise the caller falls through to TokenNotFoundError (no credential).
+    """
+    if getattr(g, "auth_unavailable", False) is True:
+        raise AuthServiceError(SERVICE_UNAVAILABLE_MESSAGE)
+    if getattr(g, "auth_rejected", False) is True:
+        raise TokenInvalidError("Invalid credentials")
 
 
 def get_current_user() -> AuthenticatedUser | None:
@@ -115,6 +137,7 @@ def get_current_user_or_raise() -> AuthenticatedUser:
     """
     user = get_current_user()
     if user is None:
+        _raise_if_auth_unavailable()
         raise TokenNotFoundError(
             "Authentication required",
             expected_header="Authorization",
@@ -283,6 +306,15 @@ class Ab0tAuth:
 
         # Set on flask.g
         g.auth_user = result.user
+        # 0.1.6: the credential could not be evaluated (auth unreachable while validating an API key). Not raised here
+        # (a route that does not require auth keeps working); the decorators answer 503 for it instead of 401.
+        g.auth_unavailable = getattr(result, "unavailable", False) is True
+        # 0.1.6: a bearer token or an API key WAS presented and refused (a verdict, not an outage) → the decorators
+        # answer 401 invalid_token instead of "no credentials"
+        presented = bool(parse_token_header(authorization or "", self.config.header_prefix)) or bool(
+            api_key and self.config.enable_api_key_auth
+        )
+        g.auth_rejected = presented and not result.success and not g.auth_unavailable
         g.auth_context = AuthContext(
             user=result.user,
             is_authenticated=result.success,
@@ -331,18 +363,27 @@ class Ab0tAuth:
         """
         extra: dict[str, Any] = {"fresh": True} if fresh else {}
 
+        jwt_unavailable = False
+
         # Try JWT first
         if authorization and self.config.enable_jwt_auth:
             result = self._authenticate_jwt(authorization, **extra)
             self._metrics.record_auth_attempt(result.success)
             if result.success:
                 return result
+            # 0.1.6: a JWT that could not be checked (JWKS outage) is never reported as "no / bad credentials"
+            jwt_unavailable = getattr(result, "unavailable", False) is True
 
         # Try API key
         if api_key and self.config.enable_api_key_auth:
             result = self._authenticate_api_key(api_key, **extra)
             self._metrics.record_auth_attempt(result.success)
+            if not result.success and jwt_unavailable and getattr(result, "unavailable", False) is not True:
+                return AuthResult.service_unavailable()
             return result
+
+        if jwt_unavailable:
+            return AuthResult.service_unavailable()
 
         return AuthResult.fail("NO_CREDENTIALS", "No valid credentials provided")
 
@@ -373,6 +414,10 @@ class Ab0tAuth:
 
             return AuthResult.ok(user)
 
+        except JWKSFetchError as e:
+            # 0.1.6: JWKS outage — the token could not be evaluated → unavailable (503), never a 401
+            self._logger.warning("JWT validation unavailable", error=str(e))
+            return AuthResult.service_unavailable()
         except AuthError as e:
             return AuthResult.fail(e.code, e.message)
         except Exception as e:
@@ -406,7 +451,10 @@ class Ab0tAuth:
                     cache.set(api_key, response)
 
             if not response.valid:
-                return AuthResult.fail("INVALID_API_KEY", response.error or "Invalid API key")
+                # 0.1.6: static — `response.error` is the auth service's free text; logged, not returned
+                if response.error:
+                    self._logger.info("API key rejected", auth_error=response.error)
+                return AuthResult.fail("INVALID_API_KEY", "Invalid API key")
 
             if not response.user_id:
                 return AuthResult.fail(
@@ -424,12 +472,18 @@ class Ab0tAuth:
             )
             return AuthResult.ok(user)
 
-        except AuthError as e:
+        except (TokenInvalidError, TokenExpiredError) as e:
+            # a verdict about the credential itself
             return AuthResult.fail(e.code, e.message)
+        except AuthError as e:
+            # 0.1.6: no answer from auth (network error, 5xx, 429, other 4xx, unusable 2xx) — the key could not be
+            # evaluated → unavailable (503), never 401 "invalid key". See AuthGuard._authenticate_api_key.
+            self._logger.warning("API key validation unavailable", error_code=e.code, error=str(e))
+            return AuthResult.service_unavailable()
         except Exception as e:
-            # the raw exception text is logged, never returned to the caller.
-            self._logger.warning("API key validation error", error=str(e))
-            return AuthResult.fail("API_KEY_ERROR", "API key validation failed")
+            # 0.1.6: unexpected failure while validating → unavailable (503), was 401 API_KEY_ERROR. Logged, not returned.
+            self._logger.error("API key validation error", error_type=type(e).__name__, error=str(e))
+            return AuthResult.service_unavailable()
 
     # =========================================================================
     # Authorization
@@ -448,6 +502,7 @@ class Ab0tAuth:
         """Require permission or raise PermissionDeniedError."""
         user = get_current_user()
         if not user:
+            _raise_if_auth_unavailable()
             raise TokenNotFoundError("Authentication required")
 
         result = check_permission(user, permission)
@@ -463,9 +518,12 @@ class Ab0tAuth:
     # =========================================================================
 
     def _handle_auth_error(self, error: AuthError) -> tuple[Response, int]:
-        """Handle authentication errors."""
+        """Handle authentication errors (0.1.6: with the RFC 6750 §3 `WWW-Authenticate` challenge on a 401)."""
         response = jsonify(error.to_dict())
         response.status_code = error.status_code
+        challenge = getattr(error, "www_authenticate", None)
+        if isinstance(challenge, str) and challenge:
+            response.headers["WWW-Authenticate"] = challenge
         return response, error.status_code
 
     # =========================================================================
@@ -537,9 +595,10 @@ def _run_auth_checks_sync(
     For Flask, check callback receives only user since request is global.
 
     Security features:
-    - Validates callback returns bool (non-bool treated as False)
-    - Catches exceptions from callbacks (treated as failure)
-    - Logs warnings for debugging
+    - A non-bool return is a bug in the callback → AuthCheckError (500, logged; 0.1.6) — never read as False
+    - A callback that RAISES is never read as a deny (0.1.6): see ab0t_auth.dependencies._run_auth_checks — its own
+      AuthError / werkzeug HTTPException propagates; infrastructure failure → 503 (PermissionCheckUnavailableError);
+      anything else → 500 (AuthCheckError); logged with the traceback; another check's real answer still wins.
     """
     all_checks: list[AuthCheckSync] = []
 
@@ -551,6 +610,7 @@ def _run_auth_checks_sync(
     if not all_checks:
         return  # No checks to run
 
+    unevaluated: tuple[Exception, Exception | None] | None = None  # (classified error, original) of the first failed check
     for check_fn in all_checks:
         callback_name = getattr(check_fn, "__name__", repr(check_fn))
 
@@ -558,14 +618,35 @@ def _run_auth_checks_sync(
         try:
             raw_result = check_fn(user)
         except Exception as e:
-            _logger.warning(
-                "Check callback '%s' raised exception: %s. Treating as False.",
+            classified = _classify_check_exception(e, (_WerkzeugHTTPException,))
+            if classified is e:
+                raise  # the callback's own deliberate answer (AuthError / HTTPException)
+            _logger.error(
+                "Check callback '%s' raised %s; the check could not be evaluated (answered %s, not a deny)",
                 callback_name,
-                str(e),
+                type(e).__name__,
+                classified.status_code,
+                exc_info=True,
             )
-            raw_result = False
+            if unevaluated is None:
+                unevaluated = (classified, e)
+            continue
 
-        # Validate return type (non-bool is treated as False)
+        if not isinstance(raw_result, bool):
+            # 0.1.6: a non-bool return is a bug in the callback, not an answer — refused LOUDLY (500 AuthCheckError,
+            # logged at ERROR), never read as False (a silent 403) or, in the decorators, as truthy (an allow). Like a
+            # raised exception it does not hide another check's real answer.
+            _logger.error(
+                "Check callback '%s' returned non-bool type '%s'; the check could not be evaluated (answered 500). "
+                "Check callbacks MUST return bool.",
+                callback_name,
+                type(raw_result).__name__,
+            )
+            if unevaluated is None:
+                unevaluated = (AuthCheckError(), None)
+            continue
+
+        # Validate return type (a non-bool was already refused above — 0.1.6; this only normalises)
         result = _validate_check_result_sync(raw_result, callback_name)
 
         # Short-circuit for "any" mode on success
@@ -575,6 +656,10 @@ def _run_auth_checks_sync(
         # Short-circuit for "all" mode on failure
         if check_mode == "all" and not result:
             raise PermissionDeniedError(check_error)
+
+    # A check could not be evaluated and no other check decided → refuse as 503/500, never as a deny
+    if unevaluated is not None:
+        raise unevaluated[0] from unevaluated[1]
 
     # If we get here in "any" mode, no check passed
     if check_mode == "any":
@@ -640,6 +725,7 @@ def login_required(
         def decorated(*args: P.args, **kwargs: P.kwargs) -> T:
             user = get_current_user()
             if user is None:
+                _raise_if_auth_unavailable()
                 raise TokenNotFoundError(
                     "Authentication required",
                     expected_header="Authorization",
@@ -690,6 +776,7 @@ def permission_required(
         def decorated(*args: P.args, **kwargs: P.kwargs) -> T:
             user = get_current_user()
             if user is None:
+                _raise_if_auth_unavailable()
                 raise TokenNotFoundError("Authentication required")
 
             result = check_permission(user, permission)
@@ -748,6 +835,7 @@ def permissions_required(
         def decorated(*args: P.args, **kwargs: P.kwargs) -> T:
             user = get_current_user()
             if user is None:
+                _raise_if_auth_unavailable()
                 raise TokenNotFoundError("Authentication required")
 
             if require_all:
@@ -804,6 +892,7 @@ def role_required(
         def decorated(*args: P.args, **kwargs: P.kwargs) -> T:
             user = get_current_user()
             if user is None:
+                _raise_if_auth_unavailable()
                 raise TokenNotFoundError("Authentication required")
 
             if role not in user.roles:
@@ -854,6 +943,7 @@ def permission_pattern_required(
         def decorated(*args: P.args, **kwargs: P.kwargs) -> T:
             user = get_current_user()
             if user is None:
+                _raise_if_auth_unavailable()
                 raise TokenNotFoundError("Authentication required")
 
             result = check_permission_pattern(user, pattern)

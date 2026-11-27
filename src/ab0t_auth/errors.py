@@ -10,6 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+import structlog
+
+#: 0.1.6: the ONE client-facing text for "a dependency could not answer" (house error contract: static, no URL, no
+#: exception text). The real cause goes to the server log.
+SERVICE_UNAVAILABLE_MESSAGE = "Service temporarily unavailable"
+
 
 @dataclass(frozen=True, slots=True)
 class ErrorDetail:
@@ -50,6 +57,21 @@ class AuthError(Exception):
             details=self.details if self.details else None,
         )
 
+    @property
+    def www_authenticate(self) -> str | None:
+        """0.1.6: the `WWW-Authenticate` challenge for this error's response, or None.
+
+        RFC 6750 §3: every 401 from a bearer-protected resource carries `WWW-Authenticate: Bearer`. A request that
+        carried no credential gets no error code (§3.1: "SHOULD NOT include an error code"); any other 401 (invalid,
+        expired, malformed, rejected API key) gets `error="invalid_token"`. Static — never an `error_description`.
+        Non-401 errors return None. The library's FastAPI / middleware / Flask handlers set it.
+        """
+        if self.status_code != 401:
+            return None
+        if self.code in _NO_CREDENTIAL_CODES:
+            return "Bearer"
+        return 'Bearer error="invalid_token"'
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON response."""
         result: dict[str, Any] = {
@@ -59,6 +81,32 @@ class AuthError(Exception):
         if self.details:
             result["details"] = self.details
         return result
+
+
+#: 401 codes that mean "no credential was presented" (RFC 6750 §3.1: challenge without an error code).
+_NO_CREDENTIAL_CODES = frozenset({"TOKEN_NOT_FOUND", "NO_CREDENTIALS", "AUTH_REQUIRED"})
+
+#: RFC 6750 §3 scope-token = 1*NQCHAR, NQCHAR = %x21 / %x23-5B / %x5D-7E (no space, no `"`, no `\`).
+_SCOPE_TOKEN_CHARS = frozenset(chr(c) for c in range(0x21, 0x7F) if c not in (0x22, 0x5C))
+
+
+def _insufficient_scope_challenge(required: Any) -> str | None:
+    """0.1.6: RFC 6750 §3.1 `insufficient_scope` challenge for a 403 that names what was REQUIRED, else None.
+
+    `scope="..."` lists the required tokens (a list → space-delimited) only when each one is a valid scope-token. A
+    string is used only when it is ONE token: a comma-joined value ("one of a,b", "roles:a,b") is ambiguous, so the
+    challenge is then sent without `scope`. The required value is static per route (it is already in
+    `details.required`), so this adds no information about the caller.
+    """
+    if not required:
+        return None
+    if isinstance(required, str):
+        tokens = [required] if "," not in required else []
+    else:
+        tokens = [str(t) for t in required if t]
+    if tokens and all(t and set(t) <= _SCOPE_TOKEN_CHARS for t in tokens):
+        return f'Bearer error="insufficient_scope", scope="{" ".join(tokens)}"'
+    return 'Bearer error="insufficient_scope"'
 
 
 class TokenExpiredError(AuthError):
@@ -110,7 +158,12 @@ class TokenNotFoundError(AuthError):
 
 
 class PermissionDeniedError(AuthError):
-    """User lacks required permission."""
+    """User lacks required permission.
+
+    The response body names only what was REQUIRED (`details.required`, like RFC 6750's insufficient_scope). 0.1.6:
+    `user_permissions` is no longer put in the body — it told any caller (and anyone who saw the response) the
+    caller's full permission list. It is kept on the exception as `.user_permissions` for your own server-side logs.
+    """
 
     error_code = "PERMISSION_DENIED"
     status_code = 403
@@ -125,13 +178,26 @@ class PermissionDeniedError(AuthError):
         details: dict[str, Any] = {}
         if required_permission:
             details["required"] = required_permission
-        if user_permissions is not None:
-            details["user_permissions"] = user_permissions
+        # server-side only (0.1.6): never in details / to_dict()
+        self.user_permissions: list[str] | None = (
+            list(user_permissions) if user_permissions is not None else None
+        )
         super().__init__(message, details=details if details else None)
+
+    @property
+    def www_authenticate(self) -> str | None:
+        """0.1.6: RFC 6750 §3.1 — a permission named as REQUIRED is missing → `Bearer error="insufficient_scope"`
+        (with `scope=`). A deny that names nothing (a custom check, a policy) gets no challenge."""
+        return _insufficient_scope_challenge(self.details.get("required"))
 
 
 class InsufficientScopeError(AuthError):
-    """Token lacks required scope."""
+    """Token lacks required scope.
+
+    The body names only what was REQUIRED (`details.required`, like RFC 6750 §3.1 `insufficient_scope` + `scope`).
+    0.1.6: the token's own scopes are no longer put in the body (`details.provided` told any caller what the credential
+    can do); they are kept on the exception as `.token_scopes` for your own server-side logs.
+    """
 
     error_code = "INSUFFICIENT_SCOPE"
     status_code = 403
@@ -146,13 +212,25 @@ class InsufficientScopeError(AuthError):
         details: dict[str, Any] = {}
         if required_scopes:
             details["required"] = required_scopes
-        if token_scopes:
-            details["provided"] = token_scopes
+        # server-side only (0.1.6): never in details / to_dict()
+        self.token_scopes: list[str] | None = list(token_scopes) if token_scopes is not None else None
         super().__init__(message, details=details if details else None)
+
+    @property
+    def www_authenticate(self) -> str | None:
+        """0.1.6: RFC 6750 §3.1 `Bearer error="insufficient_scope"` (with `scope=` the required scopes)."""
+        return _insufficient_scope_challenge(self.details.get("required")) or 'Bearer error="insufficient_scope"'
 
 
 class AuthServiceError(AuthError):
-    """Error communicating with Ab0t auth service."""
+    """Error communicating with Ab0t auth service.
+
+    0.1.6: the response body is STATIC — `{"error": "AUTH_SERVICE_ERROR", "message": "Service temporarily
+    unavailable"}`. `service_url` / `original_error` (and the descriptive `message`) used to reach the body through
+    `details`, telling any caller the internal auth URL and the raw transport error. They are kept on the exception
+    (`.service_url`, `.original_error`, `.message`, `str(exc)`) and logged once, server-side, when the error is
+    created with them (event `auth_service_error`, logger `ab0t_auth`).
+    """
 
     error_code = "AUTH_SERVICE_ERROR"
     status_code = 503
@@ -164,16 +242,82 @@ class AuthServiceError(AuthError):
         service_url: str | None = None,
         original_error: str | None = None,
     ) -> None:
-        details: dict[str, Any] = {}
-        if service_url:
-            details["service_url"] = service_url
-        if original_error:
-            details["original_error"] = original_error
-        super().__init__(message, details=details if details else None)
+        # server-side only (0.1.6): never in details / to_dict()
+        self.service_url: str | None = service_url
+        self.original_error: str | None = original_error
+        super().__init__(message)
+        if service_url or original_error:
+            structlog.get_logger("ab0t_auth").warning(
+                "auth_service_error",
+                error=message,
+                service_url=service_url,
+                original_error=original_error,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Static client body (0.1.6): the code and the one unavailable text — never the URL / cause / message."""
+        return {"error": self.code, "message": SERVICE_UNAVAILABLE_MESSAGE}
+
+
+class PermissionCheckUnavailableError(AuthServiceError):
+    """0.1.6: a server-side permission check could not be EVALUATED — the auth service was unreachable or answered
+    5xx (and `permission_fallback="deny"`). That is an infrastructure failure, not a policy answer: it is a 503
+    (retryable), never a 403. The body is static (`AUTH_SERVICE_ERROR`, "Service temporarily unavailable"); the cause
+    is logged server-side. Still fail-closed: the request is refused.
+
+    Also raised (0.1.6) when a custom authorization check callback fails for an infrastructure reason (timeout,
+    connection error, a dependency's 5xx): the check could not be evaluated."""
+
+    def __init__(self, message: str = SERVICE_UNAVAILABLE_MESSAGE) -> None:
+        super().__init__(message)
+
+
+class AuthCheckError(AuthError):
+    """0.1.6: a custom authorization check callback (`check=` / `checks=`) raised an unexpected exception — a
+    programming error in the callback, not a policy answer. Answered **500** with a static body
+    (`{"error": "AUTH_CHECK_ERROR", "message": "Internal server error"}`); the exception is logged with its traceback.
+    Before 0.1.6 it was swallowed and answered as a 403 deny. Still fail-closed: the request is refused."""
+
+    error_code = "AUTH_CHECK_ERROR"
+    status_code = 500
+
+    def __init__(self, message: str = "Internal server error") -> None:
+        super().__init__(message)
+
+
+def _is_infrastructure_failure(exc: BaseException) -> bool:
+    """A failure to REACH something (timeout, connection, a dependency's 5xx) — "could not evaluate" → 503."""
+    if isinstance(exc, (TimeoutError, ConnectionError, httpx.RequestError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500
+    return False
+
+
+def _classify_check_exception(exc: Exception, passthrough: tuple[type[BaseException], ...] = ()) -> Exception:
+    """0.1.6: what an exception raised by a custom check callback means — never a silent deny.
+
+    - an `AuthError` (or a framework HTTP exception in `passthrough`) is the callback's own deliberate answer →
+      returned unchanged (re-raise it as-is);
+    - an infrastructure failure → `PermissionCheckUnavailableError` (503, static);
+    - anything else (a bug in the callback) → `AuthCheckError` (500, static).
+    Pure function; the caller logs and raises.
+    """
+    if isinstance(exc, AuthError) or (passthrough and isinstance(exc, passthrough)):
+        return exc
+    if _is_infrastructure_failure(exc):
+        return PermissionCheckUnavailableError()
+    return AuthCheckError()
 
 
 class JWKSFetchError(AuthError):
-    """Error fetching JWKS keys."""
+    """Error fetching JWKS keys.
+
+    0.1.6: the response body is STATIC — `{"error": "JWKS_FETCH_ERROR", "message": "Service temporarily
+    unavailable"}`. `jwks_url` (an internal URL) used to reach the body through `details`, and the message carried the
+    raw fetch error (`"Failed to fetch JWKS: <httpx error, with the URL>"`). Both stay on the exception (`.jwks_url`,
+    `.message`, `str(exc)`) and are logged once when the error is created with a URL (event `jwks_fetch_error`).
+    """
 
     error_code = "JWKS_FETCH_ERROR"
     status_code = 503
@@ -184,8 +328,15 @@ class JWKSFetchError(AuthError):
         *,
         jwks_url: str | None = None,
     ) -> None:
-        details = {"jwks_url": jwks_url} if jwks_url else None
-        super().__init__(message, details=details)
+        # server-side only (0.1.6): never in details / to_dict()
+        self.jwks_url: str | None = jwks_url
+        super().__init__(message)
+        if jwks_url:
+            structlog.get_logger("ab0t_auth").warning("jwks_fetch_error", error=message, jwks_url=jwks_url)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Static client body (0.1.6): the code and the one unavailable text — never the URL / cause."""
+        return {"error": self.code, "message": SERVICE_UNAVAILABLE_MESSAGE}
 
 
 class ConfigurationError(AuthError):
@@ -425,20 +576,38 @@ def map_jwt_error(error: Exception) -> AuthError:
 
     Pure function - no side effects.
     """
+    # 0.1.6: classified by the PyJWT exception TYPE first (InvalidSignatureError is a DecodeError subclass, so it is
+    # checked before it); the historical message-text match below is the fallback for anything else.
+    import jwt as _pyjwt
+
+    if isinstance(error, _pyjwt.ExpiredSignatureError):
+        return TokenExpiredError("Token has expired")
+    if isinstance(error, _pyjwt.InvalidSignatureError):
+        return TokenInvalidError("Invalid token", reason="invalid_signature")
+    if isinstance(error, _pyjwt.DecodeError):
+        return TokenInvalidError("Invalid token", reason="malformed_token")
+    if isinstance(error, _pyjwt.InvalidAudienceError):
+        return TokenInvalidError("Invalid token", reason="invalid_audience")
+    if isinstance(error, _pyjwt.InvalidIssuerError):
+        return TokenInvalidError("Invalid token", reason="invalid_issuer")
+
     error_str = str(error).lower()
 
+    # 0.1.6: STATIC messages — PyJWT's text (e.g. "Signature has expired", "Invalid audience", decode errors that can
+    # quote token bytes) was the 401 message. The classification into `reason` is unchanged; the PyJWT text is logged
+    # by the caller (jwt.validate_token_local, event `jwt_rejected`), never returned.
     if "expired" in error_str:
-        return TokenExpiredError(str(error))
+        return TokenExpiredError("Token has expired")
     if "signature" in error_str:
-        return TokenInvalidError(str(error), reason="invalid_signature")
+        return TokenInvalidError("Invalid token", reason="invalid_signature")
     if "decode" in error_str or "malformed" in error_str:
-        return TokenInvalidError(str(error), reason="malformed_token")
+        return TokenInvalidError("Invalid token", reason="malformed_token")
     if "audience" in error_str:
-        return TokenInvalidError(str(error), reason="invalid_audience")
+        return TokenInvalidError("Invalid token", reason="invalid_audience")
     if "issuer" in error_str:
-        return TokenInvalidError(str(error), reason="invalid_issuer")
+        return TokenInvalidError("Invalid token", reason="invalid_issuer")
 
-    return TokenInvalidError(str(error))
+    return TokenInvalidError("Invalid token")
 
 
 def map_http_error(status_code: int, message: str) -> AuthError:

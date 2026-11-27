@@ -16,8 +16,9 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.types import ASGIApp
 
 from ab0t_auth.core import AuthContext, AuthenticatedUser
-from ab0t_auth.errors import AuthError
+from ab0t_auth.errors import SERVICE_UNAVAILABLE_MESSAGE, AuthError, AuthServiceError
 from ab0t_auth.guard import AuthGuard
+from ab0t_auth.jwt import parse_token_header
 from ab0t_auth.logging import get_logger, log_auth_attempt, Timer
 
 
@@ -121,7 +122,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # Check if auth is required for this path
         requires_auth = self._requires_auth(request.url.path)
 
+        # 0.1.6: the credential could not be evaluated (auth unreachable while validating an API key) — a 503, never a
+        # 401. Recorded on request.state so the route decorators (@protected, ...) answer 503 too.
+        unavailable = getattr(result, "unavailable", False) is True
+
         if requires_auth and not result.success:
+            if unavailable:
+                return self.on_error(AuthServiceError(SERVICE_UNAVAILABLE_MESSAGE))
+            if result.error_code == "NO_CREDENTIALS" and parse_token_header(
+                authorization or "", self.guard.config.header_prefix
+            ):
+                # 0.1.6: a bearer token WAS presented and rejected → 401 invalid_token (RFC 6750 §3.1), static
+                return self.on_error(AuthError("Invalid token", code="TOKEN_INVALID"))
             error = AuthError(
                 result.error_message or "Authentication required",
                 code=result.error_code or "AUTH_REQUIRED",
@@ -129,6 +141,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return self.on_error(error)
 
         # Attach to request state
+        request.state.auth_unavailable = unavailable
         request.state.auth_user = result.user
         request.state.auth_context = self.guard.get_context(
             user=result.user,
@@ -183,11 +196,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _default_error_handler(error: AuthError) -> Response:
-        """Default error handler returning JSON response."""
+        """Default error handler returning JSON response (0.1.6: with the RFC 6750 §3 challenge on a 401)."""
         return JSONResponse(
             status_code=error.status_code,
             content=error.to_dict(),
+            headers=_challenge_headers(error),
         )
+
+
+def _challenge_headers(error: Any) -> dict[str, str]:
+    """`{"WWW-Authenticate": ...}` for a 401 AuthError (RFC 6750 §3), else {} (0.1.6)."""
+    challenge = getattr(error, "www_authenticate", None)
+    return {"WWW-Authenticate": challenge} if isinstance(challenge, str) and challenge else {}
 
 
 # =============================================================================
@@ -304,10 +324,12 @@ def create_auth_exception_handler() -> Callable[[Request, AuthError], Response]:
     """
 
     async def handler(request: Request, exc: AuthError) -> Response:
+        headers = {"X-Request-ID": getattr(request.state, "request_id", "unknown")}
+        headers.update(_challenge_headers(exc))  # 0.1.6: WWW-Authenticate on every 401 (RFC 6750 §3)
         return JSONResponse(
             status_code=exc.status_code,
             content=exc.to_dict(),
-            headers={"X-Request-ID": getattr(request.state, "request_id", "unknown")},
+            headers=headers,
         )
 
     return handler

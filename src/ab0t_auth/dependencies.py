@@ -11,13 +11,17 @@ import asyncio
 from typing import Annotated, Any, Callable, Literal, Sequence
 
 from fastapi import Depends, Header, Request
+from starlette.exceptions import HTTPException as _StarletteHTTPException
 
 from ab0t_auth.core import (
     AuthCheckCallable,
     AuthenticatedUser,
 )
 from ab0t_auth.errors import (
+    _classify_check_exception,
+    AuthCheckError,
     InsufficientScopeError,
+    PermissionCheckUnavailableError,
     PermissionDeniedError,
     TokenExpiredError,
     TokenInvalidError,
@@ -86,9 +90,12 @@ async def _run_auth_checks(
     Supports both sync and async check functions.
 
     Security features:
-    - Validates callback returns bool (non-bool treated as False)
-    - Catches exceptions from callbacks (treated as failure)
-    - Logs warnings for debugging
+    - A non-bool return is a bug in the callback → AuthCheckError (500, logged; 0.1.6) — never read as False
+    - A callback that RAISES is never read as a deny (0.1.6, house error contract): an `AuthError` / `HTTPException`
+      it raises is its own answer and propagates as-is; an infrastructure failure (timeout, connection error, a
+      dependency's 5xx) is `PermissionCheckUnavailableError` (503); anything else is a bug → `AuthCheckError` (500).
+      Both are logged with the traceback; both refuse the request (fail-closed). A real answer from the other checks
+      still wins: "any" passes if another check returns True, "all" denies (403) if another check returns False.
     """
     all_checks: list[AuthCheckCallable] = []
 
@@ -100,6 +107,7 @@ async def _run_auth_checks(
     if not all_checks:
         return  # No checks to run
 
+    unevaluated: tuple[Exception, Exception | None] | None = None  # (classified error, original) of the first failed check
     for check_fn in all_checks:
         callback_name = getattr(check_fn, "__name__", repr(check_fn))
 
@@ -110,14 +118,35 @@ async def _run_auth_checks(
             else:
                 raw_result = check_fn(user, request)
         except Exception as e:
-            _logger.warning(
-                "Check callback '%s' raised exception: %s. Treating as False.",
+            classified = _classify_check_exception(e, (_StarletteHTTPException,))
+            if classified is e:
+                raise  # the callback's own deliberate answer (AuthError / HTTPException)
+            _logger.error(
+                "Check callback '%s' raised %s; the check could not be evaluated (answered %s, not a deny)",
                 callback_name,
-                str(e),
+                type(e).__name__,
+                classified.status_code,
+                exc_info=True,
             )
-            raw_result = False
+            if unevaluated is None:
+                unevaluated = (classified, e)
+            continue
 
-        # Validate return type (non-bool is treated as False)
+        if not isinstance(raw_result, bool):
+            # 0.1.6: a non-bool return is a bug in the callback, not an answer — refused LOUDLY (500 AuthCheckError,
+            # logged at ERROR), never read as False (a silent 403) or, in the decorators, as truthy (an allow). Like a
+            # raised exception it does not hide another check's real answer.
+            _logger.error(
+                "Check callback '%s' returned non-bool type '%s'; the check could not be evaluated (answered 500). "
+                "Check callbacks MUST return bool.",
+                callback_name,
+                type(raw_result).__name__,
+            )
+            if unevaluated is None:
+                unevaluated = (AuthCheckError(), None)
+            continue
+
+        # Validate return type (a non-bool was already refused above — 0.1.6; this only normalises)
         result = _validate_check_result(raw_result, callback_name)
 
         # Short-circuit for "any" mode on success
@@ -127,6 +156,10 @@ async def _run_auth_checks(
         # Short-circuit for "all" mode on failure
         if check_mode == "all" and not result:
             raise PermissionDeniedError(check_error)
+
+    # A check could not be evaluated and no other check decided → refuse as 503/500, never as a deny
+    if unevaluated is not None:
+        raise unevaluated[0] from unevaluated[1]
 
     # Final check for "any" mode - none passed
     if check_mode == "any":
@@ -148,6 +181,15 @@ async def _authenticate(
 def _fresh_kwargs(fresh: bool) -> dict[str, Any]:
     """Keyword args for verify_* calls: `fresh` only when set (keeps patched verify_* functions working)."""
     return {"fresh": True} if fresh else {}
+
+
+def _unavailable(result: Any) -> bool:
+    """0.1.6: True only for a PermissionResult flagged `unavailable` (the check could not be evaluated → 503).
+
+    Strictly `is True` via getattr, so a patched verify_* returning a test double without the field (or a MagicMock,
+    whose attributes are truthy) keeps its 0.1.5 behaviour instead of turning into a 503 / AttributeError.
+    """
+    return getattr(result, "unavailable", False) is True
 
 
 # =============================================================================
@@ -273,6 +315,9 @@ def require_permission(
             # Client-side check from JWT claims (default)
             result = check_permission(user, permission)
 
+        if _unavailable(result):
+            # 0.1.6: the check could not be evaluated (auth unreachable / 5xx) — 503, not a 403 policy deny
+            raise PermissionCheckUnavailableError()
         if not result.allowed:
             raise PermissionDeniedError(
                 result.reason or f"Permission '{permission}' required",
@@ -340,6 +385,8 @@ def require_any_permission(
             # Client-side check from JWT claims (default)
             result = check_any_permission(user, *permissions)
 
+        if _unavailable(result):
+            raise PermissionCheckUnavailableError()  # 0.1.6: could not evaluate → 503
         if not result.allowed:
             raise PermissionDeniedError(
                 result.reason or f"One of permissions required: {', '.join(permissions)}",
@@ -407,6 +454,8 @@ def require_all_permissions(
             # Client-side check from JWT claims (default)
             result = check_all_permissions(user, *permissions)
 
+        if _unavailable(result):
+            raise PermissionCheckUnavailableError()  # 0.1.6: could not evaluate → 503
         if not result.allowed:
             raise PermissionDeniedError(
                 result.reason or f"All permissions required: {', '.join(permissions)}",
@@ -867,6 +916,9 @@ def require_auth_and_permission(
             )
         else:
             result = check_permission(user, permission)
+        if _unavailable(result):
+            # 0.1.6: the check could not be evaluated (auth unreachable / 5xx) — 503, not a 403 policy deny
+            raise PermissionCheckUnavailableError()
         if not result.allowed:
             raise PermissionDeniedError(
                 result.reason or f"Permission '{permission}' required",

@@ -264,7 +264,19 @@ async def verify_permission(
 
         if response.allowed:
             return PermissionResult.grant(permission)
-        return PermissionResult.deny(permission, response.reason or "Permission denied")
+        # 0.1.6: the auth service's deny `reason` is free text written by ANOTHER service (it can name orgs, roles,
+        # policy) and every dependency / decorator renders `result.reason` as the 403 message — it no longer reaches
+        # the client. The result carries a static reason; the auth service's text goes to the server log only.
+        if response.reason:
+            import structlog
+
+            structlog.get_logger("ab0t_auth").info(
+                "permission_denied_by_auth",
+                permission=permission,
+                user_id=user.user_id,
+                auth_reason=response.reason,
+            )
+        return PermissionResult.deny(permission, "Permission denied")
 
     except AuthServiceError as e:
         # Auth service unreachable or erroring.
@@ -283,9 +295,9 @@ async def verify_permission(
         )
         if config.permission_fallback == "client":
             return check_permission(user, permission)
-        return PermissionResult.deny(
-            permission, "Permission check failed: auth service unavailable"
-        )
+        # 0.1.6: still a refusal (allowed=False, fail-closed) but flagged `unavailable` — the FastAPI dependencies answer
+        # it 503 (PermissionCheckUnavailableError, static body), never 403: "could not evaluate" is not a policy deny.
+        return PermissionResult.service_unavailable(permission)
 
 
 async def verify_any_permission(
@@ -307,6 +319,7 @@ async def verify_any_permission(
     `resource_type` / `resource_id` are sent with every check and are part of the cache key (as in verify_permission).
     """
     extra: dict[str, Any] = {"fresh": True} if fresh else {}
+    unavailable = False
     for perm in permissions:
         result = await verify_permission(
             client,
@@ -322,6 +335,11 @@ async def verify_any_permission(
         )
         if result.allowed:
             return result
+        unavailable = unavailable or result.unavailable
+
+    if unavailable:
+        # 0.1.6: none allowed and at least one could not be evaluated → "unavailable", not a policy deny
+        return PermissionResult.service_unavailable(permissions[0] if permissions else "")
 
     return PermissionResult.deny(
         permissions[0] if permissions else "",
